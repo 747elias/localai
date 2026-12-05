@@ -19,7 +19,7 @@ def main() -> int:
     ensure_dirs()
     logging.basicConfig(filename=str(LOGS_DIR / "start.log"), level=logging.INFO, encoding="utf-8",
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    missing = [k for k in engines.ENGINE_KINDS if engines.engine_info(k) is None]
+    missing = [k for k in engines.LLAMA_KINDS if engines.engine_info(k) is None]
     if not missing:
         print("  llama.cpp-Engines vorhanden.")
         return 0

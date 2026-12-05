@@ -214,7 +214,7 @@
         <form id="composer" class="composer">
           <div id="attachPreview" class="attach-preview hidden"></div>
           <div id="imgOpts" class="img-opts hidden">
-            <span class="img-opts-title">🎨 Bild erzeugen</span>
+            <span class="img-opts-title" id="imgOptsTitle">🎨 Bild erzeugen</span>
             <label>Grösse <select id="imgSize"></select></label>
             <label title="Mehr Schritte = mehr Details, aber langsamer. Leer = Standard des Modells">Schritte
               <input type="number" id="imgSteps" min="1" max="150" step="1"></label>
@@ -222,13 +222,15 @@
               <input type="number" id="imgSeed" min="0" step="1" placeholder="zufällig"></label>
             <label class="grow" id="imgNegWrap" title="Was NICHT auf dem Bild sein soll">Ohne
               <input type="text" id="imgNeg" placeholder="z. B. unscharf, Text, Wasserzeichen"></label>
+            <label id="vidFramesWrap" class="hidden" title="Anzahl Einzelbilder des Videos: mehr = längeres Video, aber deutlich langsamer. Leer = Standard des Modells">Länge (Bilder)
+              <input type="number" id="vidFrames" min="9" max="241" step="8"></label>
             <label id="imgStrengthWrap" class="hidden" title="Wie stark das angehängte Bild verändert wird: wenig = nah am Original, viel = fast neues Bild">Veränderung <b id="imgStrengthVal">60 %</b>
               <input type="range" id="imgStrength" min="0.1" max="1" step="0.05" value="0.6"></label>
             <span class="small-text" title="Bildmodelle wurden fast nur mit englischen Beschreibungen trainiert">💡 Englische Beschreibungen funktionieren meist besser</span>
           </div>
           <div class="composer-row">
-            <label class="btn icon hidden" id="attachBtn" title="Bild anhängen (nur Modelle mit Bildverständnis)">
-              &#128206;<input type="file" id="attachInput" accept="image/*" hidden>
+            <label class="btn icon hidden" id="attachBtn" title="Datei oder Bild anhängen">
+              &#128206;<input type="file" id="attachInput" multiple hidden>
             </label>
             <button class="btn icon" id="micBtn" type="button" title="Spracheingabe: klicken, sprechen, nochmals klicken (lokale Spracherkennung)">&#127908;</button>
             <textarea id="input" rows="1" placeholder="Nachricht eingeben ... (Enter = senden, Shift+Enter = neue Zeile)"></textarea>

@@ -34,16 +34,24 @@ from fastapi.responses import JSONResponse, StreamingResponse
 log = logging.getLogger("image_server")
 
 STATE: dict[str, Any] = {"status": "loading", "error": None, "t2i": None, "i2i": None, "name": "", "device": "",
-                         "cls": "", "loaded_at": None, "model": "", "cfg": {}}
+                         "cls": "", "loaded_at": None, "model": "", "cfg": {}, "video": False}
 GEN_LOCK = threading.Lock()
 CURRENT_CANCEL: dict[str, threading.Event | None] = {"ev": None}
 
 app = FastAPI(title="LocalAI Bild-Server")
 
 
+def is_video_class(cls: str) -> bool:
+    c = cls.lower()
+    return "ltx" in c or "video" in c or c.startswith("wan")
+
+
 def defaults(cls: str) -> dict[str, Any]:
     """Sinnvolle Standardwerte je Modellart (Schritte, Grösse, Guidance)."""
     c = cls.lower()
+    if is_video_class(cls):  # LTX-Video: 704 x 480, ca. 1,6 s bei 25 Bildern/s
+        return {"steps": 25, "size": 704, "width": 704, "height": 480, "guidance": 3.0, "negative": True,
+                "frames": 41, "fps": 25}
     if "latentconsistency" in c or "lcm" in c:
         return {"steps": 4, "size": 512, "guidance": 8.0, "negative": False}
     if "flux" in c:
@@ -75,7 +83,11 @@ def load_pipeline(args: argparse.Namespace) -> None:
             props["CACHE_DIR"] = args.cache_dir
         log.info("Lade %s (%s) auf %s ...", args.model, STATE["cls"] or "?", args.device)
         STATE["props"] = props
-        STATE["t2i"] = ov_genai.Text2ImagePipeline(args.model, args.device, **props)
+        if is_video_class(STATE["cls"]):
+            STATE["video"] = True
+            STATE["t2i"] = ov_genai.Text2VideoPipeline(args.model, args.device, **props)
+        else:
+            STATE["t2i"] = ov_genai.Text2ImagePipeline(args.model, args.device, **props)
         STATE["status"] = "ready"
         STATE["loaded_at"] = time.time()
         log.info("Bildmodell geladen in %.1f s", time.time() - t0)
@@ -150,6 +162,9 @@ def _worker(body: dict[str, Any], q: "queue.Queue[tuple[str, Any]]", cancel_ev: 
                 return cancel_ev.is_set()  # True = abbrechen
 
             kw["callback"] = callback
+            if STATE["video"]:
+                _video(body, prompt, kw, d, width, height, seed, t0, q, cancel_ev)
+                return
             if body.get("image"):
                 if STATE["i2i"] is None:
                     q.put(("progress", {"step": 0, "total": steps, "stage": "Bild → Bild vorbereiten"}))
@@ -176,6 +191,64 @@ def _worker(body: dict[str, Any], q: "queue.Queue[tuple[str, Any]]", cancel_ev: 
             CURRENT_CANCEL["ev"] = None
 
 
+def _video(body: dict[str, Any], prompt: str, kw: dict[str, Any], d: dict[str, Any], width: int, height: int,
+           seed: int, t0: float, q: "queue.Queue[tuple[str, Any]]", cancel_ev: threading.Event) -> None:
+    """Text → Video (bzw. Bild → Video) mit OpenVINO GenAI; Ergebnis als animiertes WebP."""
+    import numpy as np
+    import openvino_genai as ov_genai
+    from PIL import Image
+
+    width = _round32(body.get("width"), d.get("width") or d["size"])
+    height = _round32(body.get("height"), d.get("height") or d["size"])
+    frames = max(9, min(257, int(body.get("frames") or d.get("frames") or 41)))
+    frames = (frames - 1) // 8 * 8 + 1  # LTX: 8n + 1 Bilder
+    fps = int(body.get("fps") or d.get("fps") or 25)
+    gen = dict(kw, width=width, height=height, num_frames=frames, frame_rate=fps)
+    gen.pop("rng_seed", None)
+    gen["generator"] = ov_genai.TorchGenerator(seed) if hasattr(ov_genai, "TorchGenerator") else None
+    if gen["generator"] is None:
+        gen.pop("generator")
+    if body.get("image"):
+        if STATE["i2i"] is None:
+            q.put(("progress", {"step": 0, "total": kw["num_inference_steps"], "stage": "Bild → Video vorbereiten"}))
+            STATE["i2i"] = ov_genai.Image2VideoPipeline(STATE["model"], STATE["device"], **(STATE.get("props") or {}))
+        img = _image_to_tensor(str(body["image"]), width, height)
+        call = lambda g: STATE["i2i"].generate(img, prompt, **g)  # noqa: E731
+    else:
+        call = lambda g: STATE["t2i"].generate(prompt, **g)  # noqa: E731
+    try:
+        out = call(gen)
+    except TypeError:  # ältere Versionen ohne Fortschritts-Rückruf / Generator
+        gen.pop("callback", None)
+        gen.pop("generator", None)
+        out = call(gen)
+    if cancel_ev.is_set():
+        q.put(("done", {"stopped": True}))
+        return
+    arr = np.asarray(out.video.data)
+    if arr.ndim == 5:
+        arr = arr[0]
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr * (255 if arr.max() <= 1.0 else 1), 0, 255).astype("uint8")
+    pics = [Image.fromarray(f) for f in arr]
+    buf = io.BytesIO()
+    pics[0].save(buf, format="WEBP", save_all=True, append_images=pics[1:], duration=int(1000 / max(1, fps)),
+                 loop=0, quality=85)
+    q.put(("video", {"data": base64.b64encode(buf.getvalue()).decode("ascii"), "mime": "image/webp",
+                     "format": "webp", "fps": fps, "frames": len(pics), "width": width, "height": height,
+                     "steps": kw["num_inference_steps"], "seed": seed, "guidance": kw["guidance_scale"],
+                     "seconds": round(time.time() - t0, 2)}))
+    q.put(("done", {"stopped": False}))
+
+
+def _round32(v: Any, default: int) -> int:
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        n = default
+    return max(128, min(1280, n // 32 * 32))
+
+
 @app.get("/health")
 def health() -> JSONResponse:
     if STATE["status"] == "ready":
@@ -187,8 +260,8 @@ def health() -> JSONResponse:
 
 @app.get("/info")
 def info() -> dict[str, Any]:
-    return {"kind": "image", "class": STATE["cls"], "defaults": STATE["cfg"], "name": STATE["name"],
-            "device": STATE["device"], "image_to_image": True}
+    return {"kind": "video" if STATE["video"] else "image", "class": STATE["cls"], "defaults": STATE["cfg"],
+            "name": STATE["name"], "device": STATE["device"], "image_to_image": True, "video": STATE["video"]}
 
 
 @app.post("/v1/cancel")

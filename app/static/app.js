@@ -13,7 +13,7 @@
   const S = {
     status: null, models: [], availability: null, stopped: false, hubKind: "gguf",
     gen: {}, downloads: [], prevDownloadStates: {}, chats: LS.get("chats", []), activeChat: LS.get("activeChat", null),
-    generating: false, abort: null, attachment: null, recommended: [],
+    generating: false, abort: null, attachment: null, attachments: [], recommended: [],
   };
 
   // Startskript je nach Betriebssystem (start.bat / start.sh)
@@ -328,7 +328,7 @@
     // Offene Eingaben nicht zerstören: nur neu rendern, wenn kein Element fokussiert ist
     if (!force && list.contains(document.activeElement) && ["SELECT", "INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
     list.innerHTML = "";
-    for (const m of models) list.appendChild(modelCard(m, engOf(m.id) || {}, d.availability[m.format]));
+    for (const m of models) list.appendChild(modelCard(m, engOf(m.id) || {}, d.availability[availKey(m)] || d.availability[m.format]));
     $("#unloadAllBtn").classList.toggle("hidden", engList().length < 2);
     if (all.length && !models.length) list.innerHTML = `<div class="empty small"><p>Kein Modell passt zu Suche/Filter.</p></div>`;
   }
@@ -351,7 +351,8 @@
     const defCtx = device === "NPU" ? 4096 : 8192;
     let ctx = prefs["ctx_" + device] || Math.min(defCtx, ctxOpts[ctxOpts.length - 1]);
 
-    const npuTag = m.format === "openvino" && m.kind !== "image" ? `<span class="tag ${m.npu === "good" ? "good" : m.npu === "bad" ? "bad" : "warn"}" title="${esc(m.npu_text)}">NPU: ${m.npu === "good" ? "geeignet" : m.npu === "bad" ? "ungeeignet" : m.npu === "ok" ? "möglich" : "?"}</span>` : "";
+    const media = m.kind === "image" || m.kind === "video";
+    const npuTag = m.format === "openvino" && !media && !m.vlm ? `<span class="tag ${m.npu === "good" ? "good" : m.npu === "bad" ? "bad" : "warn"}" title="${esc(m.npu_text)}">NPU: ${m.npu === "good" ? "geeignet" : m.npu === "bad" ? "ungeeignet" : m.npu === "ok" ? "möglich" : "?"}</span>` : "";
     const compat = devices.map(x => `<span class="tag ${avail[x] && avail[x].available ? "" : "bad"}" title="${esc(avail[x] && avail[x].reason || "")}">${x}</span>`).join("");
     const loadedTag = state === "ready" ? `<span class="tag good">● geladen auf ${esc(st.device)}</span>` :
       state === "loading" ? `<span class="tag warn"><span class="spinner"></span> lädt auf ${esc(st.device)} …</span>` :
@@ -374,10 +375,13 @@
       </div>
       <div class="tags">
         <span class="tag fmt-${m.format}">${m.format === "gguf" ? "GGUF" : "OpenVINO"}</span>
-        ${m.kind === "image" ? '<span class="tag good" title="Erzeugt Bilder aus einer Beschreibung – im Chat nutzbar. Mit angehängtem Bild auch Bild → Bild.">🎨 Text → Bild</span>' : ""}
+        ${m.kind === "image" ? `<span class="tag ${m.sd_supported === false ? "bad" : "good"}" title="Erzeugt Bilder aus einer Beschreibung – im Chat nutzbar. Mit angehängtem Bild auch Bild → Bild.">🎨 Text → Bild</span>` : ""}
+        ${m.kind === "video" ? `<span class="tag ${m.sd_supported === false ? "bad" : "good"}" title="Erzeugt kurze Videos aus einer Beschreibung – im Chat nutzbar. Mit angehängtem Bild auch Bild → Video (je nach Modell).">🎬 Text → Video</span>` : ""}
+        ${m.vlm ? '<span class="tag good" title="Versteht Bilder: im Chat mit 📎 ein Bild anhängen">Bilder verstehen</span>' : ""}
+        ${m.sd_supported === false ? '<span class="tag bad" title="' + esc(m.sd_unsupported_text || "") + '">nicht unterstützt</span>' : ""}
         <span class="tag">${esc(m.quant)}</span>
         ${m.params ? `<span class="tag" title="Parameter (B = Milliarden)${m.params.approx ? " – geschätzt" : ""}">${fmtParams(m.params)}</span>` : ""}
-        <span class="tag" title="Belegt auf der SSD${m.mmproj ? " (inkl. mmproj-Datei)" : ""}">💾 ${fmtBytes(m.disk || m.size)}</span>
+        <span class="tag" title="Belegt auf der SSD${m.mmproj ? " (inkl. mmproj-Datei)" : ""}${(m.components || []).length ? " (ohne Zusatzdateien)" : ""}">💾 ${fmtBytes(m.disk || m.size)}</span>
         ${m.mmproj ? '<span class="tag good" title="Bildverständnis über mmproj-Datei">Bilder (mmproj)</span>' : ""}
         ${m.moe ? '<span class="tag" title="Mixture of Experts: pro Wort wird nur ein kleiner Teil des Modells gebraucht – ideal für den SSD-Modus">MoE</span>' : ""}
         ${m.context_max ? `<span class="tag">max. Kontext ${fmtNum(m.context_max)}</span>` : ""}
@@ -386,11 +390,11 @@
         ${loadedTag}
         ${m.complete ? "" : '<span class="tag bad">unvollständig</span>'}
       </div>
-      <div class="controls">
+      <div class="controls${media ? " media" : ""}">
         <label>Gerät
           <select class="dev">${devices.map(x => `<option value="${x}" ${x === device ? "selected" : ""} ${avail[x] && avail[x].available ? "" : "disabled"}>${x}${avail[x] && avail[x].available ? "" : " (nicht verfügbar)"}</option>`).join("")}</select>
         </label>
-        <label class="${m.kind === "image" ? "hidden" : ""}">Kontextgröße
+        <label class="${media ? "hidden" : ""}">Kontextgröße
           <select class="ctx">${ctxOpts.map(c => `<option value="${c}" ${c === ctx ? "selected" : ""}>${fmtNum(c)}</option>`).join("")}</select>
         </label>
         <div class="extra"></div>
@@ -412,19 +416,27 @@
     const unavailable = devices.filter(x => avail[x] && !avail[x].available).map(x => `${x}: ${avail[x].reason}`);
     reasons.innerHTML = unavailable.map(r => `<div class="reason">⚠ ${esc(r)}</div>`).join("");
 
-    const ssdOn = () => m.format === "gguf" && modelPrefs(m.id).ssd === true;
+    const ssdOn = () => m.format === "gguf" && !media && modelPrefs(m.id).ssd === true;
     function renderExtra() {
       const dev = devSel.value;
       let html = "";
-      if (m.format === "gguf" && dev === "GPU" && !(ssdOn() && m.moe && modelPrefs(m.id).ssd_cpumoe !== false)) {
+      if (m.format === "gguf" && !media && dev === "GPU" && !(ssdOn() && m.moe && modelPrefs(m.id).ssd_cpumoe !== false)) {
         const layers = (m.layers || 32) + 1;
         let ngl = prefs.ngl == null ? (ssdOn() ? 0 : layers) : Math.min(prefs.ngl, layers);
         html += `<div class="ngl-box">GPU-Layers: <b class="nglv">${ngl >= layers ? "alle" : ngl}</b> / ${layers}
           <input type="range" class="ngl" min="0" max="${layers}" value="${ngl}">
           <div class="hint">Die iGPU kann nur einen Teil des RAMs nutzen (meist ca. die Hälfte). Ist das Modell zu groß, weniger Layers wählen – der Rest läuft auf der CPU.</div></div>`;
       }
-      if (m.kind === "image") {
-        html += `<div class="ngl-box">🎨 Bildmodell: Nach dem Laden im <b>Chat</b> beschreiben, was auf dem Bild sein soll. Mit 📎 ein Bild anhängen = Bild verändern (Bild → Bild).${dev === "GPU" ? " Auf der GPU meist deutlich schneller; das erste Laden kompiliert das Modell (danach Cache)." : ""}</div>`;
+      if (m.sd_supported === false) {
+        html += `<div class="ngl-box reason">⚠ ${esc(m.sd_unsupported_text || "Dieses Modell wird nicht unterstützt.")}</div>`;
+      } else if (media) {
+        const what = m.kind === "video" ? "🎬 Videomodell: Nach dem Laden im <b>Chat</b> beschreiben, was im Video passieren soll. Mit 📎 ein Startbild anhängen = Bild → Video (je nach Modell)."
+          : "🎨 Bildmodell: Nach dem Laden im <b>Chat</b> beschreiben, was auf dem Bild sein soll. Mit 📎 ein Bild anhängen = Bild verändern (Bild → Bild).";
+        const gpu = dev === "GPU" ? (m.format === "gguf" ? " Auf der GPU (Vulkan) meist deutlich schneller." : " Auf der GPU meist deutlich schneller; das erste Laden kompiliert das Modell (danach Cache).") : (m.kind === "video" ? " Auf der CPU sehr langsam – wenn möglich GPU wählen." : "");
+        const miss = (m.components || []).filter(c => !c.present);
+        const comp = miss.length ? `<div class="hint">Beim ersten Laden werden automatisch Zusatzdateien heruntergeladen (einmalig, ${fmtBytes(m.components_missing)}): ${miss.map(c => esc(c.label)).join(", ")}.</div>` : "";
+        const eng = m.format === "gguf" ? `<div class="hint">Läuft mit stable-diffusion.cpp (wird beim ersten Mal automatisch geladen). ${m.kind === "video" ? "Das erste Video" : "Das erste Bild"} dauert länger (Modell wird dann geladen).</div>` : "";
+        html += `<div class="ngl-box media-box">${what}${gpu}${comp}${eng}</div>`;
       }
       if (m.format === "openvino" && dev === "NPU") {
         html += `<div class="ngl-box ${m.npu === "bad" ? "reason" : ""}">${esc(m.npu_text)}. Der erste NPU-Start kompiliert das Modell (kann einige Minuten dauern), danach geht es dank Cache schneller.</div>`;
@@ -456,8 +468,8 @@
     function renderSsd() {
       const slot = $(".ssd-slot", card);
       const light = $(".ram-light", card);
-      if (m.format !== "gguf") {
-        slot.innerHTML = m.ram_light.level === "red" ? `<div class="ssd-box muted small-text">Der SSD-Modus für grosse Modelle geht nur mit GGUF-Modellen – OpenVINO-Modelle müssen komplett in den RAM passen.</div>` : "";
+      if (m.format !== "gguf" || media) {
+        slot.innerHTML = m.ram_light.level === "red" && !media ? `<div class="ssd-box muted small-text">Der SSD-Modus für grosse Modelle geht nur mit GGUF-Modellen – OpenVINO-Modelle müssen komplett in den RAM passen.</div>` : "";
         return;
       }
       const p = modelPrefs(m.id);
@@ -512,7 +524,7 @@
       if (ssd && est && !est.possible && !confirmBox("Selbst für den SSD-Modus ist gerade sehr wenig RAM frei. Andere Programme schliessen oder einen kleineren Kontext wählen.\n\nTrotzdem versuchen?")) return;
       if (ssd && est && est.speed === "crawl" && !confirmBox(`Geschätzt nur ca. ${est.tps.toString().replace(".", ",")} Tokens/s – eine Antwort kann viele Minuten dauern.\n\nTrotzdem laden?`)) return;
       const body = { id: m.id, device: dev, ctx: +ctxSel.value, mmproj: m.mmproj ? p.mmproj !== false : false };
-      if (m.format === "gguf" && dev === "GPU") { const r = $(".ngl", card); if (r && +r.value < +r.max) body.ngl = +r.value; }
+      if (m.format === "gguf" && !media && dev === "GPU") { const r = $(".ngl", card); if (r && +r.value < +r.max) body.ngl = +r.value; }
       if (ssd) body.ssd = { enabled: true, kv_quant: p.ssd_kv !== false, small_batch: p.ssd_batch !== false, warmup: !!p.ssd_warmup, cpu_moe: p.ssd_cpumoe !== false, threads: +p.ssd_threads || 0 };
       try {
         await api("/api/models/load", { body });
@@ -743,6 +755,8 @@
       ${p ? `<span class="tag strong" title="Parameter (B = Milliarden)${p.approx ? " – geschätzt" : ""}">${fmtParams(p)}</span>` : ""}
       ${r.moe ? '<span class="tag" title="Mixture of Experts: pro Wort rechnet nur ein Teil des Modells – schnell und gut für den SSD-Modus">MoE</span>' : ""}
       ${r.image_ok && !r.chat_ok ? `<span class="tag good" title="Bildmodell – nach dem Download unter „Meine Modelle“ laden und im Chat Bilder erzeugen">🎨 ${esc(r.type_label)} · im Chat nutzbar</span>`
+        : r.video_ok && !r.chat_ok ? `<span class="tag good" title="Videomodell – nach dem Download unter „Meine Modelle“ laden und im Chat kurze Videos erzeugen">🎬 ${esc(r.type_label)} · im Chat nutzbar</span>`
+        : r.vision_ok ? `<span class="tag good" title="Versteht Bilder: im Chat mit 📎 ein Bild anhängen">👁 Bild + Text → Text · im Chat nutzbar</span>`
         : r.speech_ok ? `<span class="tag good" title="Spracherkennung – wird in Einstellungen & System → Spracheingabe verwendet (nicht unter Meine Modelle)">🎙 Spracheingabe</span>`
         : `<span class="tag ${r.chat_ok ? "" : "bad"}" title="${r.chat_ok ? "Im Chat nutzbar" : "Kein Chatmodell – kann mit LocalAI nicht im Chat genutzt werden"}">${esc(r.type_label)}${r.chat_ok ? "" : " · nicht im Chat nutzbar"}</span>`}
       ${r.ctx ? `<span class="tag" title="Maximale Kontextlänge">${r.ctx >= 1000000 ? Math.round(r.ctx / 1048576) + "M" : Math.round(r.ctx / 1024) + "k"} Kontext</span>` : ""}
@@ -775,7 +789,7 @@
       $("#searchResults").innerHTML = S.searchResults.map(resultHtml).join("");
       $$(".result", $("#searchResults")).forEach(el => el.addEventListener("click", () => {
         const r = S.searchResults[+el.dataset.i];
-        if (!r.chat_ok && !r.speech_ok && !r.image_ok && !confirmBox(`„${r.id}“ ist kein Chatmodell (${r.type_label}) und kann in LocalAI nicht im Chat genutzt werden.\n\nTrotzdem die Dateien ansehen?`)) return;
+        if (!r.chat_ok && !r.speech_ok && !r.image_ok && !r.video_ok && !confirmBox(`„${r.id}“ ist kein Chatmodell (${r.type_label}) und kann in LocalAI nicht im Chat genutzt werden.\n\nTrotzdem die Dateien ansehen?`)) return;
         openRepo(r.id, kind);
       }));
       $("#moreBtn").classList.toggle("hidden", !d.next);
@@ -800,6 +814,12 @@
       <span class="muted small-text">⬇ ${fmtNum(d.downloads)} · ♥ ${fmtNum(d.likes)} · freier RAM für Modelle: ~${fmtBytes(d.ram_available)} von ${fmtBytes(d.ram_total)}</span></div>`;
     if (d.gated) html += `<div class="note warn">Dieses Modell ist zugangsbeschränkt. Auf huggingface.co Zugang anfordern ${d.has_token ? "(Token ist eingetragen)" : "und unter Einstellungen ein HF-Token eintragen"}.</div>`;
     if (!d.entries.length) { $("#modalBody").innerHTML = html + '<div class="note warn">Keine passenden Modelldateien gefunden.</div>'; return; }
+    const md = d.media;
+    if (md) {
+      html += md.supported ? `<div class="note good-note">${md.mode === "video" ? "🎬 Videomodell" : "🎨 Bildmodell"} (${esc(md.label)}, läuft mit stable-diffusion.cpp): nach dem Download unter <b>Meine Modelle</b> laden (CPU oder GPU) und im <b>Chat</b> beschreiben, was ${md.mode === "video" ? "im Video passieren" : "auf dem Bild sein"} soll.${md.needs_image ? " Dieses Modell braucht ein Startbild (mit 📎 anhängen)." : ""}
+          ${md.extra.length ? `<div class="small-text">Beim ersten Laden werden zusätzlich automatisch geladen: ${md.extra.map(esc).join(", ")} (ca. ${fmtBytes(md.extra_size)}, einmalig).</div>` : ""}</div>`
+        : `<div class="note warn">${esc(md.text)}</div>`;
+    }
     if (kind === "gguf") {
       if (d.mmproj.length) {
         html += `<div class="note"><label class="row gap"><input type="checkbox" id="mmCheck" checked> Bildverständnis-Datei (mmproj) mitladen:</label>
@@ -825,11 +845,12 @@
             ${e.aux ? '<div class="muted">Zusatzdatei (MTP/Draft) – kein eigenständiges Chatmodell</div>' : ""}</td>
           <td>${fmtBytes(e.size)}</td>
           <td>${e.aux ? "" : `<span class="light ${e.ram_light.level}" title="Geschätzter Bedarf ${fmtBytes(e.ram_need)}">${esc(e.ram_light.text)}</span>`}
-            ${!e.aux && e.ram_light.level === "red" && e.ssd ? `<div class="small-text ${e.ssd.possible && e.ssd.tps >= 1 ? "" : "muted"}">SSD-Modus: ca. ${e.ssd.tps >= 10 ? Math.round(e.ssd.tps) : String(e.ssd.tps).replace(".", ",")} Tokens/s – ${esc(e.ssd.label)}</div>` : ""}</td>
+            ${!e.aux && !md && e.ram_light.level === "red" && e.ssd ? `<div class="small-text ${e.ssd.possible && e.ssd.tps >= 1 ? "" : "muted"}">SSD-Modus: ca. ${e.ssd.tps >= 10 ? Math.round(e.ssd.tps) : String(e.ssd.tps).replace(".", ",")} Tokens/s – ${esc(e.ssd.label)}</div>` : ""}</td>
           <td>${e.aux ? "" : `<button class="btn small primary" data-e="${i}">Herunterladen</button>`}</td></tr>`;
       });
       html += "</tbody></table>";
-      html += `<p class="muted small-text">Tipp: Q4_K_M ist ein guter Kompromiss aus Qualität und Größe. Für die GPU (Arc 140V) passen Modelle bis ca. 12–14 GB am besten.</p>`;
+      html += md ? `<p class="muted small-text">Tipp: Q4_0/Q4_K oder Q8_0 sind ein guter Kompromiss aus Qualität und Größe. Der RAM-Bedarf enthält Textencoder und VAE.</p>`
+        : `<p class="muted small-text">Tipp: Q4_K_M ist ein guter Kompromiss aus Qualität und Größe. Für die GPU (Arc 140V) passen Modelle bis ca. 12–14 GB am besten.</p>`;
     } else {
       const e = d.entries[0];
       html += `<table class="files"><thead><tr><th>Modell</th><th>Quantisierung</th><th>Größe</th><th>RAM</th><th>NPU</th><th></th></tr></thead><tbody>
@@ -839,6 +860,8 @@
         <td><button class="btn small primary" data-e="0" ${e.supported ? "" : "disabled"}>Herunterladen</button></td></tr></tbody></table>
         ${e.supported ? "" : `<div class="note warn">${esc(e.unsupported_reason)}</div>`}
         ${e.speech ? `<div class="note good-note">🎙 Spracherkennungs-Modell: nach dem Download unter <b>Einstellungen &amp; System → Spracheingabe</b> auswählen (erscheint nicht unter „Meine Modelle“).</div>` : ""}
+        ${e.video ? `<div class="note good-note">🎬 Videomodell: nach dem Download unter <b>Meine Modelle</b> laden (am besten GPU) und im <b>Chat</b> beschreiben, was im Video passieren soll. Mit angehängtem Bild auch Bild → Video.</div>` : ""}
+        ${e.vision ? `<div class="note good-note">👁 Versteht Bilder: nach dem Download unter <b>Meine Modelle</b> laden und im <b>Chat</b> mit 📎 Bilder anhängen und Fragen dazu stellen.</div>` : ""}
         ${e.image ? `<div class="note good-note">🎨 Bildmodell: nach dem Download unter <b>Meine Modelle</b> laden (CPU oder GPU) und im <b>Chat</b> beschreiben, was auf dem Bild sein soll. Mit angehängtem Bild auch Bild → Bild.</div>` : ""}
         <p class="muted small-text">Für die NPU sind Modelle mit symmetrischer INT4-Quantisierung (meist „int4-cw“ im Namen) nötig. Andere OpenVINO-Modelle laufen auf CPU und GPU.</p>`;
     }
@@ -941,7 +964,7 @@
       if (act === "del") {
         if (!confirmBox(`Chat „${c.title}“ löschen?`)) return;
         if (S.gen[id]) stopGeneration(id);
-        const imgs = c.messages.filter(m => m.image_url).map(m => m.image_url);
+        const imgs = c.messages.filter(m => m.image_url || m.video_url).map(m => m.image_url || m.video_url);
         if (imgs.length) api("/api/images/delete", { body: { names: imgs } }).catch(() => {});
         S.chats = S.chats.filter(x => x.id !== id);
         if (S.activeChat === id) S.activeChat = S.chats[0] ? S.chats[0].id : null;
@@ -964,8 +987,10 @@
 
   function msgHtml(msg, streaming) {
     if (msg.role === "user") {
-      const img = msg.image ? `<img src="${msg.image}" alt="Bild">` : "";
-      return `<div class="msg user">${img}${esc(msg.content)}</div>`;
+      const imgs = msgImages(msg);
+      const img = imgs.length ? `<div class="msg-imgs">${imgs.map(u => `<img src="${u}" alt="Bild">`).join("")}</div>` : "";
+      const files = (msg.files || []).length ? `<div class="msg-files">${msg.files.map(f => `<span class="msg-file" title="${esc(fmtNum(f.chars || (f.text || "").length))} Zeichen${f.truncated ? " (gekürzt)" : ""}">📄 ${esc(f.name)}</span>`).join("")}</div>` : "";
+      return `<div class="msg user">${img}${files}${esc(msg.content)}</div>`;
     }
     if (msg.kind === "image") return imageMsgHtml(msg, streaming);
     const sp = splitThink(msg.content || "");
@@ -985,7 +1010,14 @@
 
   function imageMsgHtml(msg, streaming) {
     let inner = "";
-    if (msg.image_url) {
+    if (msg.video_url) {
+      const mt = msg.image_meta || {};
+      const ext = msg.video_url.split(".").pop();
+      const fname = "localai-" + (msg.prompt || "video").toLowerCase().replace(/[^a-z0-9äöü]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) + (mt.seed != null ? "-" + mt.seed : "") + "." + ext;
+      const media = ext === "webp" ? `<img class="gen-img" src="${esc(msg.video_url)}" alt="${esc(msg.prompt || "Video")}">`
+        : `<video class="gen-video" src="${esc(msg.video_url)}" controls loop autoplay muted playsinline></video>`;
+      inner = `${media}<div class="gen-img-actions"><a href="${esc(msg.video_url)}" download="${esc(fname)}">⬇ Speichern</a>${mt.seed != null ? `<a href="#" class="reuse-seed" data-seed="${mt.seed}" title="Seed übernehmen: gleiche Beschreibung ergibt wieder dieses Video">🎲 Seed ${mt.seed} übernehmen</a>` : ""}</div>`;
+    } else if (msg.image_url) {
       const mt = msg.image_meta || {};
       const fname = "localai-" + (msg.prompt || "bild").toLowerCase().replace(/[^a-z0-9äöü]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) + (mt.seed != null ? "-" + mt.seed : "") + ".png";
       inner = `<a href="${esc(msg.image_url)}" target="_blank" rel="noopener" title="In voller Grösse öffnen"><img class="gen-img" src="${esc(msg.image_url)}" alt="${esc(msg.prompt || "Bild")}" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('i'),{className:'muted',textContent:'(Bild nicht mehr vorhanden)'}))"></a>
@@ -996,16 +1028,18 @@
       const p = msg.progress;
       const pct = p && p.total ? Math.round(100 * p.step / p.total) : 0;
       const txt = p && p.stage ? p.stage : p && p.total ? `Schritt ${p.step} von ${p.total}` : "Beschreibung wird verarbeitet …";
-      inner = `<div class="img-progress"><div class="img-placeholder"></div><div><span class="spinner"></span> Bild wird erzeugt … ${esc(txt)}</div><div class="bar"><span style="width:${pct}%"></span></div></div>`;
+      inner = `<div class="img-progress"><div class="img-placeholder"></div><div><span class="spinner"></span> ${msg.video ? "Video" : "Bild"} wird erzeugt … ${esc(txt)}</div><div class="bar"><span style="width:${pct}%"></span></div></div>`;
     } else {
-      inner = `<i class="muted">${msg.stopped ? "(gestoppt – kein Bild erzeugt)" : "(kein Bild)"}</i>`;
+      inner = `<i class="muted">${msg.stopped ? `(gestoppt – ${msg.video ? "kein Video" : "kein Bild"} erzeugt)` : msg.video ? "(kein Video)" : "(kein Bild)"}</i>`;
     }
     const mt = msg.image_meta || {};
     const parts = [];
-    if (msg.image_url && mt.width) parts.push(`${mt.width} × ${mt.height}`);
-    if (msg.image_url && mt.steps) parts.push(`${mt.steps} Schritte`);
-    if (msg.image_url && mt.seconds != null) parts.push(`⏱ ${String(mt.seconds).replace(".", ",")} s`);
-    if (mt.i2i) parts.push("Bild → Bild");
+    const done = msg.image_url || msg.video_url;
+    if (done && mt.width) parts.push(`${mt.width} × ${mt.height}`);
+    if (msg.video_url && mt.frames) parts.push(`${mt.frames} Bilder${mt.fps ? ` · ${String((mt.frames / mt.fps).toFixed(1)).replace(".", ",")} s Video` : ""}`);
+    if (done && mt.steps) parts.push(`${mt.steps} Schritte`);
+    if (done && mt.seconds != null) parts.push(`⏱ ${String(mt.seconds).replace(".", ",")} s`);
+    if (mt.i2i) parts.push(msg.video ? "Bild → Video" : "Bild → Bild");
     if (msg.model) parts.push(esc(msg.model));
     const stats = parts.length && !streaming ? `<div class="stats">${parts.map(x => `<span>${x}</span>`).join("")}</div>` : "";
     return `<div class="msg assistant ${msg.error ? "error" : ""}"><div class="body">${inner}</div>${stats}</div>`;
@@ -1050,7 +1084,7 @@
     const sel = $("#chatModel"), chosen = chosenModelId(), list = engList().filter(e => e.state !== "error");
     const favs = (S.models || []).filter(m => m.favorite && !list.some(e => e.model_id === m.id))
       .sort((a, b) => a.name.localeCompare(b.name, "de"));
-    let html = list.map(e => `<option value="${esc(e.model_id)}">${isFav(e.model_id) ? "★ " : ""}${e.kind === "image" ? "🎨 " : ""}${esc(e.model_name)} · ${esc(e.device)}${e.state === "loading" ? " (lädt …)" : ""}</option>`).join("");
+    let html = list.map(e => `<option value="${esc(e.model_id)}">${isFav(e.model_id) ? "★ " : ""}${e.kind === "image" ? (e.image && e.image.video ? "🎬 " : "🎨 ") : e.vision ? "👁 " : ""}${esc(e.model_name)} · ${esc(e.device)}${e.state === "loading" ? " (lädt …)" : ""}</option>`).join("");
     if (!list.length) html = `<option value="">Kein Modell geladen</option>`;
     if (favs.length) html += `<optgroup label="★ Favoriten – auswählen zum Laden">${favs.map(m => `<option value="load:${esc(m.id)}">★ ${esc(m.name)} – laden</option>`).join("")}</optgroup>`;
     if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
@@ -1065,7 +1099,7 @@
   }
   // Favorit direkt aus dem Chat laden - mit den Einstellungen der Modellkarte (Gerät, Kontext, SSD-Modus)
   async function quickLoad(m) {
-    const p = modelPrefs(m.id), av = (S.availability || {})[m.format] || {};
+    const p = modelPrefs(m.id), av = (S.availability || {})[availKey(m)] || (S.availability || {})[m.format] || {};
     const ok = (d) => m.devices.includes(d) && av[d] && av[d].available;
     const dev = ok(p.device) ? p.device : (["GPU", ...m.devices].find(ok) || "CPU");
     const ssd = m.format === "gguf" && !!p.ssd;
@@ -1105,38 +1139,55 @@
     else $("#noModelHint").innerHTML = 'Kein Modell geladen. Bitte zuerst unter <a href="#models">Meine Modelle</a> ein Modell laden' +
       ((S.models || []).some(m => m.favorite) ? ' – oder oben bei <b>🤖 Modell</b> einen Favoriten (★) wählen.' : '.');
     const img = ready && e.kind === "image";
-    $("#attachBtn").classList.toggle("hidden", !(ready && (e.vision || img)));
-    $("#attachBtn").title = img ? "Bild anhängen und mit der Beschreibung verändern (Bild → Bild)" : "Bild anhängen (nur Modelle mit Bildverständnis)";
-    if (!(ready && (e.vision || img))) clearAttachment();
+    const vid = img && !!(e.image && e.image.video);
+    const i2i = img && !!(e.image && (e.image.image_to_image || e.image.needs_image));
+    const canAttach = ready && (!img || i2i);
+    $("#attachBtn").classList.toggle("hidden", !canAttach);
+    $("#attachBtn").title = !ready ? "" : img ? (vid ? "Startbild anhängen (Bild → Video)" : "Bild anhängen und mit der Beschreibung verändern (Bild → Bild)")
+      : e.vision ? "Dateien oder Bilder anhängen (Text, PDF, Word, Excel, Code … und Bilder)" : "Dateien anhängen (Text, PDF, Word, Excel, Code …) – Bilder versteht dieses Modell nicht";
+    $("#attachInput").accept = img ? "image/*" : e && e.vision ? "" : attachAccept();
+    if (!canAttach) { if (S.attachments.length) clearAttachment(); }
+    else {
+      const keep = S.attachments.filter(a => a.kind === "image" ? (img || e.vision) : !img);
+      if (keep.length !== S.attachments.length) { S.attachments = keep; renderAttachments(); }
+    }
     $("#thinkSel").classList.toggle("hidden", img);
     $("#thinkHint").classList.toggle("hidden", img);
     $("#imgOpts").classList.toggle("hidden", !img);
-    $("#input").placeholder = img ? "Bild beschreiben, z. B. „lighthouse at sunset, oil painting“ …"
+    $("#imgOptsTitle").textContent = vid ? "🎬 Video erzeugen" : "🎨 Bild erzeugen";
+    $("#input").placeholder = vid ? "Video beschreiben, z. B. „a cat walking through a rainy alley“ …"
+      : img ? "Bild beschreiben, z. B. „lighthouse at sunset, oil painting“ …"
       : "Nachricht eingeben ... (Enter = senden, Shift+Enter = neue Zeile)";
     if (img) renderImgOpts(e);
     updateThinkHint();
   }
 
   // ---- Bilder erzeugen (Bildmodell im Chat gewählt): Grösse, Schritte, Seed, "Ohne" (negativer Prompt)
-  const IMG = Object.assign({ size: "auto", steps: "", neg: "", strength: 0.6 }, LS.get("imgOpts", {}));
+  const IMG = Object.assign({ size: "auto", steps: "", neg: "", strength: 0.6, frames: "" }, LS.get("imgOpts", {}));
   const IMG_SIZES = [[512, 512], [768, 768], [1024, 1024], [512, 768], [768, 512], [768, 1024], [1024, 768], [832, 1216], [1216, 832]];
+  const VID_SIZES = [[480, 272], [512, 288], [640, 352], [704, 480], [832, 480], [480, 832], [512, 512], [1024, 576], [1280, 704]];
   function imgDefaults(e) { return (e && e.image && e.image.defaults) || { steps: 4, size: 512, guidance: 7.5, negative: true }; }
   function renderImgOpts(e) {
-    const d = imgDefaults(e), sel = $("#imgSize");
+    const d = imgDefaults(e), sel = $("#imgSize"), vid = !!(e.image && e.image.video);
     const lbl = ([w, h]) => `${w} × ${h}${w === h ? "" : w < h ? " (hoch)" : " (quer)"}`;
-    const html = `<option value="auto">Standard (${d.size} × ${d.size})</option>` +
-      IMG_SIZES.map(s => `<option value="${s[0]}x${s[1]}">${lbl(s)}</option>`).join("");
+    const dw = d.width || d.size, dh = d.height || d.size;
+    const html = `<option value="auto">Standard (${dw} × ${dh})</option>` +
+      (vid ? VID_SIZES : IMG_SIZES).map(s => `<option value="${s[0]}x${s[1]}">${lbl(s)}</option>`).join("");
     if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
     sel.value = [...sel.options].some(o => o.value === IMG.size) ? IMG.size : "auto";
     $("#imgSteps").placeholder = String(d.steps);
     if (document.activeElement !== $("#imgSteps")) $("#imgSteps").value = IMG.steps;
     if (document.activeElement !== $("#imgNeg")) $("#imgNeg").value = IMG.neg;
     $("#imgNegWrap").classList.toggle("hidden", !d.negative);
+    $("#vidFramesWrap").classList.toggle("hidden", !vid);
+    $("#vidFrames").placeholder = String(d.frames || 33);
+    if (document.activeElement !== $("#vidFrames")) $("#vidFrames").value = IMG.frames;
     $("#imgStrength").value = IMG.strength;
     $("#imgStrengthVal").textContent = Math.round(IMG.strength * 100) + " %";
-    $("#imgStrengthWrap").classList.toggle("hidden", !S.attachment);
+    $("#imgStrengthWrap").classList.toggle("hidden", !S.attachment || vid);
   }
-  const saveImg = () => LS.set("imgOpts", { size: IMG.size, steps: IMG.steps, neg: IMG.neg, strength: IMG.strength });
+  const saveImg = () => LS.set("imgOpts", { size: IMG.size, steps: IMG.steps, neg: IMG.neg, strength: IMG.strength, frames: IMG.frames });
+  $("#vidFrames").addEventListener("input", () => { IMG.frames = $("#vidFrames").value; saveImg(); });
   $("#imgSize").addEventListener("change", () => { IMG.size = $("#imgSize").value; saveImg(); });
   $("#imgSteps").addEventListener("input", () => { IMG.steps = $("#imgSteps").value; saveImg(); });
   $("#imgNeg").addEventListener("input", () => { IMG.neg = $("#imgNeg").value; saveImg(); });
@@ -1148,6 +1199,8 @@
     const seed = $("#imgSeed").value.trim(); if (seed !== "" && !isNaN(+seed)) o.seed = Math.round(+seed);
     if (IMG.neg.trim()) o.negative_prompt = IMG.neg.trim();
     if (S.attachment) o.strength = IMG.strength;
+    const e = chatEngine();
+    if (e && e.image && e.image.video && +IMG.frames > 0) o.frames = Math.round(+IMG.frames);
     return o;
   }
 
@@ -1184,15 +1237,95 @@
   $("#composer").addEventListener("submit", (e) => { e.preventDefault(); send(); });
   $("#stopGenBtn").addEventListener("click", stopGeneration);
 
-  $("#attachInput").addEventListener("change", () => {
-    const f = $("#attachInput").files[0];
-    if (!f) return;
-    if (f.size > 15 * 1024 * 1024) { toast("Bild ist zu groß (max. 15 MB).", "error"); return; }
-    const rd = new FileReader();
-    rd.onload = () => { S.attachment = rd.result; $("#attachPreview").innerHTML = `<img src="${rd.result}"><button class="btn small" id="rmAttach">Entfernen</button>`; $("#attachPreview").classList.remove("hidden"); $("#rmAttach").onclick = clearAttachment; $("#imgStrengthWrap").classList.remove("hidden"); };
-    rd.readAsDataURL(f);
+  // ---- Anhänge: Dateien (Text wird ausgelesen und mitgeschickt) und Bilder (Modelle mit Bildverständnis,
+  //      Bildmodelle: Vorlage für Bild → Bild bzw. Startbild für Bild → Video)
+  function textExt() { return "txt md markdown csv tsv json jsonl xml html htm css js mjs cjs ts jsx tsx py java c h cpp hpp cc cs go rs rb php swift kt kts scala sh bash zsh ps1 bat cmd sql yaml yml toml ini cfg conf log tex bib srt vtt lua r m pl dart vue svelte env properties gradle cmake asm s f90 jl hs ex exs erl clj groovy ipynb rst adoc org gitignore dockerfile makefile".split(" "); }
+  function docExt() { return ["pdf", "docx", "docm", "dotx", "pptx", "ppsx", "xlsx", "xlsm", "odt", "ods", "odp", "rtf"]; }
+  function attachAccept() { return [...textExt(), ...docExt()].map(x => "." + x).join(",") + ",text/*"; }
+  const extOf = (n) => (n.includes(".") ? n.split(".").pop() : n).toLowerCase();
+  function availKey(m) { return m.format === "gguf" && (m.kind === "image" || m.kind === "video") ? "gguf_media" : m.format; }
+  function msgImages(m) { return m.images || (m.image ? [m.image] : []); }
+  function renderAttachments() {
+    const box = $("#attachPreview"), list = S.attachments;
+    S.attachment = (list.find(a => a.kind === "image" && a.data) || {}).data || null;
+    $("#imgStrengthWrap").classList.toggle("hidden", !S.attachment || !!((chatEngine() || {}).image || {}).video);
+    if (!list.length) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+    box.classList.remove("hidden");
+    box.innerHTML = list.map((a, i) => a.kind === "image"
+      ? `<span class="att" title="${esc(a.name)}"><img src="${a.data}" alt=""><button type="button" class="att-x" data-i="${i}" title="Entfernen">✕</button></span>`
+      : `<span class="att ${a.loading ? "loading" : ""}" title="${esc(a.name)}">📄 <span class="att-name">${esc(a.name)}</span><span class="att-meta">${a.loading ? '<span class="spinner"></span> wird gelesen' : `${fmtNum(a.chars)} Zeichen${a.pages ? ` · ${a.pages} S.` : ""}${a.truncated ? " · gekürzt" : ""}`}</span><button type="button" class="att-x" data-i="${i}" title="Entfernen">✕</button></span>`).join("");
+  }
+  $("#attachPreview").addEventListener("click", (ev) => {
+    const b = ev.target.closest(".att-x"); if (!b) return;
+    S.attachments.splice(+b.dataset.i, 1); renderAttachments();
   });
-  function clearAttachment() { S.attachment = null; $("#attachPreview").classList.add("hidden"); $("#attachPreview").innerHTML = ""; $("#attachInput").value = ""; $("#imgStrengthWrap").classList.add("hidden"); }
+  async function addFiles(files) {
+    const e = chatEngine();
+    if (!e) { toast("Zuerst ein Modell laden.", "error"); return; }
+    const imgEngine = e.kind === "image";
+    for (const f of files) {
+      const isImg = /^image\//.test(f.type) || /\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name);
+      if (isImg) {
+        if (!imgEngine && !e.vision) { toast(`${f.name}: Dieses Modell versteht keine Bilder. Ein Modell mit Bildverständnis laden (GGUF mit mmproj oder OpenVINO „Bild + Text“).`, "error"); continue; }
+        if (f.size > 20 * 1024 * 1024) { toast(`${f.name}: Bild ist zu gross (max. 20 MB).`, "error"); continue; }
+        const data = await new Promise((res, rej) => { const rd = new FileReader(); rd.onload = () => res(rd.result); rd.onerror = rej; rd.readAsDataURL(f); });
+        if (imgEngine) S.attachments = S.attachments.filter(a => a.kind !== "image");  // Bildmodell: genau ein Bild
+        S.attachments.push({ kind: "image", name: f.name, data });
+        renderAttachments();
+        continue;
+      }
+      if (imgEngine) { toast(`${f.name}: Bildmodelle können nur Bilder als Vorlage verwenden.`, "error"); continue; }
+      if (f.size > 60 * 1024 * 1024) { toast(`${f.name}: Datei ist zu gross (max. 60 MB).`, "error"); continue; }
+      const att = { kind: "file", name: f.name, loading: true, chars: 0 };
+      S.attachments.push(att); renderAttachments();
+      try {
+        const ext = extOf(f.name);
+        let r;
+        if (textExt().includes(ext) && f.size < 8 * 1024 * 1024) {
+          const text = (await f.text()).replace(/\r\n/g, "\n");
+          const max = 400000;
+          r = { text: text.slice(0, max), chars: Math.min(text.length, max), truncated: text.length > max };
+          if (/\u0000/.test(text.slice(0, 4000))) throw new Error("Diese Datei ist keine Textdatei.");
+        } else {
+          const resp = await fetch("/api/files/extract?name=" + encodeURIComponent(f.name), { method: "POST", body: f });
+          const d = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(d.detail || "Fehler " + resp.status);
+          r = d;
+        }
+        Object.assign(att, { text: r.text, chars: r.chars, pages: r.pages, truncated: r.truncated, loading: false });
+        if (!r.text || !r.text.trim()) throw new Error("Kein Text gefunden.");
+        const ctx = e.ctx || 8192, tokens = Math.round(S.attachments.filter(a => a.kind === "file").reduce((n, a) => n + (a.chars || 0), 0) / 3.5);
+        if (tokens > ctx * 0.8) toast(`Achtung: Die Dateien sind lang (ca. ${fmtNum(tokens)} Tokens), das Modell ist mit ${fmtNum(ctx)} Tokens Kontext geladen. Es sieht evtl. nicht alles – Modell mit grösserem Kontext laden.`, "error");
+      } catch (err) {
+        S.attachments = S.attachments.filter(a => a !== att);
+        toast(`${f.name}: ${err.message}`, "error");
+      }
+      renderAttachments();
+    }
+  }
+  $("#attachInput").addEventListener("change", async () => {
+    const files = [...$("#attachInput").files];
+    $("#attachInput").value = "";
+    await addFiles(files);
+  });
+  // Dateien in das Eingabefeld ziehen bzw. Bilder einfügen (Strg+V)
+  const composerEl = $("#composer");
+  composerEl.addEventListener("dragover", (ev) => { if ([...(ev.dataTransfer.types || [])].includes("Files") && !$("#attachBtn").classList.contains("hidden")) { ev.preventDefault(); composerEl.classList.add("dragover"); } });
+  composerEl.addEventListener("dragleave", () => composerEl.classList.remove("dragover"));
+  composerEl.addEventListener("drop", (ev) => {
+    composerEl.classList.remove("dragover");
+    if (!ev.dataTransfer.files.length || $("#attachBtn").classList.contains("hidden")) return;
+    ev.preventDefault(); addFiles([...ev.dataTransfer.files]);
+  });
+  $("#input").addEventListener("paste", (ev) => {
+    const files = [...(ev.clipboardData && ev.clipboardData.files || [])];
+    if (files.length && !$("#attachBtn").classList.contains("hidden")) { ev.preventDefault(); addFiles(files); }
+  });
+  function clearAttachment() { S.attachments = []; renderAttachments(); $("#attachInput").value = ""; }
+  // Text der angehängten Dateien für das Modell (vor der eigentlichen Frage)
+  function filesPrompt(files) {
+    return (files || []).map(f => `Datei „${f.name}“${f.truncated ? " (gekürzt)" : ""}:\n\`\`\`\n${f.text}\n\`\`\``).join("\n\n");
+  }
 
   // Jeder Chat kann gleichzeitig eine eigene Antwort schreiben lassen (z. B. Chat 1 mit dem Modell auf der
   // GPU, Chat 2 mit dem Modell auf der NPU). S.gen[chatId] = laufende Antwort dieses Chats.
@@ -1214,17 +1347,23 @@
   async function send() {
     if (currentChat() && S.gen[currentChat().id]) return;
     const text = input.value.trim();
-    if (!text && !S.attachment) return;
+    if (S.attachments.some(a => a.loading)) { toast("Die Datei wird noch gelesen – bitte kurz warten.", "error"); return; }
+    if (!text && !S.attachments.length) return;
     const e = chatEngine();
     if (!e) { toast(engList().some(x => x.state === "loading") ? "Das Modell wird noch geladen – bitte kurz warten." : "Kein Modell geladen. Bitte zuerst unter „Meine Modelle“ ein Modell laden" + ((S.models || []).some(m => m.favorite) ? " oder oben einen Favoriten wählen." : "."), "error"); return; }
-    if (e.kind === "image" && !text) { toast("Bitte beschreiben, was auf dem Bild sein soll.", "error"); return; }
+    if (e.kind === "image" && !text) { toast(e.image && e.image.video ? "Bitte beschreiben, was im Video passieren soll." : "Bitte beschreiben, was auf dem Bild sein soll.", "error"); return; }
+    if (e.kind === "image" && e.image && e.image.needs_image && !S.attachment) { toast("Dieses Modell braucht ein Startbild: bitte mit 📎 ein Bild anhängen.", "error"); return; }
     let c = currentChat() || newChat();
     c.model_id = e.model_id;
     if (e.kind === "image") return sendImage(c, e, text);
     const userMsg = { role: "user", content: text };
-    if (S.attachment) userMsg.image = S.attachment;
+    const imgs = S.attachments.filter(a => a.kind === "image").map(a => a.data);
+    const files = S.attachments.filter(a => a.kind === "file").map(a => ({ name: a.name, text: a.text, chars: a.chars, truncated: !!a.truncated }));
+    if (imgs.length) userMsg.images = imgs;
+    if (files.length) userMsg.files = files;
     c.messages.push(userMsg);
-    if (c.title === "Neuer Chat" && text) c.title = text.slice(0, 48) + (text.length > 48 ? "…" : "");
+    const t0 = text || (files[0] ? "📄 " + files[0].name : "Bild");
+    if (c.title === "Neuer Chat") c.title = t0.slice(0, 48) + (t0.length > 48 ? "…" : "");
     input.value = ""; input.style.height = "auto";
     clearAttachment();
     const jobId = "j" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -1235,8 +1374,13 @@
     if (chatSettings.system.trim()) apiMsgs.push({ role: "system", content: chatSettings.system.trim() });
     for (const m of c.messages) {
       if (m.error) continue;
-      if (m.role === "user" && m.image && e.vision) apiMsgs.push({ role: "user", content: [{ type: "text", text: m.content || "Beschreibe das Bild." }, { type: "image_url", image_url: { url: m.image } }] });
-      else if (m.role === "assistant" && m.kind === "image") apiMsgs.push({ role: "assistant", content: m.image_url ? `(Bild erzeugt: ${m.prompt || ""})` : "(kein Bild erzeugt)" });
+      if (m.role === "user") {
+        const mi = msgImages(m), fp = filesPrompt(m.files);
+        const txt = [fp, m.content].filter(Boolean).join("\n\n") || (mi.length ? "Beschreibe das Bild." : "");
+        if (mi.length && e.vision) apiMsgs.push({ role: "user", content: [{ type: "text", text: txt }, ...mi.map(u => ({ type: "image_url", image_url: { url: u } }))] });
+        else apiMsgs.push({ role: "user", content: txt + (mi.length ? "\n\n(Bild angehängt – dieses Modell kann es nicht sehen.)" : "") });
+      }
+      else if (m.role === "assistant" && m.kind === "image") apiMsgs.push({ role: "assistant", content: m.video_url ? `(Video erzeugt: ${m.prompt || ""})` : m.image_url ? `(Bild erzeugt: ${m.prompt || ""})` : "(nichts erzeugt)" });
       else if (m.role === "assistant") apiMsgs.push({ role: "assistant", content: splitThink(m.content).rest });
       else apiMsgs.push({ role: m.role, content: m.content });
     }
@@ -1249,14 +1393,14 @@
   // Bild erzeugen: Beschreibung (+ optional angehängtes Bild für Bild → Bild) an das Bildmodell
   async function sendImage(c, e, text) {
     const userMsg = { role: "user", content: text };
-    if (S.attachment) userMsg.image = S.attachment;
-    const opts = imageOpts(), attach = S.attachment;
+    if (S.attachment) userMsg.images = [S.attachment];
+    const opts = imageOpts(), attach = S.attachment, vid = !!(e.image && e.image.video);
     c.messages.push(userMsg);
-    if (c.title === "Neuer Chat") c.title = "🎨 " + text.slice(0, 44) + (text.length > 44 ? "…" : "");
+    if (c.title === "Neuer Chat") c.title = (vid ? "🎬 " : "🎨 ") + text.slice(0, 44) + (text.length > 44 ? "…" : "");
     input.value = ""; input.style.height = "auto";
     clearAttachment();
     const jobId = "j" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-    const asst = { role: "assistant", kind: "image", content: "", reasoning: "", prompt: text, model: `${e.model_name} · ${e.device}`, job: jobId };
+    const asst = { role: "assistant", kind: "image", video: vid, content: "", reasoning: "", prompt: text, model: `${e.model_name} · ${e.device}`, job: jobId };
     c.messages.push(asst);
     saveChats(); renderChatList(); renderMessages();
     const body = JSON.stringify({ job_id: jobId, chat_id: c.id, model_id: e.model_id, prompt: text, image: attach || undefined, image_opts: opts });
@@ -1279,6 +1423,10 @@
       else if (ev.type === "image") {
         asst.image_url = ev.url; delete asst.progress;
         asst.image_meta = { width: ev.width, height: ev.height, steps: ev.steps, seed: ev.seed, seconds: ev.seconds, i2i: ev.image_to_image };
+      }
+      else if (ev.type === "video") {
+        asst.video_url = ev.url; asst.video = true; delete asst.progress;
+        asst.image_meta = { width: ev.width, height: ev.height, steps: ev.steps, seed: ev.seed, seconds: ev.seconds, i2i: ev.image_to_image, frames: ev.frames, fps: ev.fps };
       }
       else if (ev.type === "done") { asst.stats = ev.stats; asst.stopped = ev.stopped; delete asst.progress; finished = true; }
       else if (ev.type === "error") { asst.error = true; asst.content += (asst.content ? "\n\n" : "") + "**Fehler:** " + ev.message; finished = true; }
@@ -1532,7 +1680,9 @@
         <div class="k">App-Ordner</div><div class="v">${esc(s.root)}</div>`;
       const en = d.engines;
       const row = (k, label) => en[k] ? `<div class="k">${label}</div><div class="v">${esc(en[k].tag)}${en[k].installed ? ` <span class="muted small-text">(${esc(en[k].installed.replace("T", " "))})</span>` : ""}</div>` : `<div class="k">${label}</div><div class="v" style="color:var(--yellow)">nicht installiert</div>`;
+      const sdRow = (k, label) => en[k] ? row(k, label) : `<div class="k">${label}</div><div class="v muted">wird beim ersten GGUF-Bildmodell geladen</div>`;
       $("#engineInfo").innerHTML = row("cpu", "llama.cpp CPU") + row("vulkan", "llama.cpp Vulkan") +
+        sdRow("sd-cpu", "stable-diffusion.cpp CPU (Bilder/Videos)") + sdRow("sd-vulkan", "stable-diffusion.cpp Vulkan") +
         `<div class="k">OpenVINO / GenAI</div><div class="v">${ov && ov.ok ? esc(ov.version.split("-")[0]) + " / " + esc((ov.genai_version || "").split("-")[0]) : "–"}</div>`;
       if (!dv.detected) setTimeout(() => { if (S.tab === "settings") loadSystem(); }, 2500);
     } catch (e) { toast(e.message, "error"); }

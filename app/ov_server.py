@@ -36,7 +36,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 log = logging.getLogger("ov_server")
 
 STATE: dict[str, Any] = {"status": "loading", "error": None, "pipe": None, "name": "", "device": "",
-                         "max_prompt": None, "loaded_at": None}
+                         "max_prompt": None, "loaded_at": None, "vlm": False}
 GEN_LOCK = threading.Lock()
 CURRENT_CANCEL: dict[str, threading.Event | None] = {"ev": None}
 
@@ -60,8 +60,13 @@ def load_pipeline(args: argparse.Namespace) -> None:
             cfg["MIN_RESPONSE_LEN"] = min_resp
             STATE["max_prompt"] = max_prompt
             log.info("NPU-Konfiguration: MAX_PROMPT_LEN=%s MIN_RESPONSE_LEN=%s", max_prompt, min_resp)
-        log.info("Lade %s auf %s (Konfiguration: %s) ...", args.model, args.device, cfg)
-        pipe = ov_genai.LLMPipeline(args.model, args.device, cfg)
+        log.info("Lade %s auf %s (Konfiguration: %s%s) ...", args.model, args.device, cfg,
+                 ", mit Bildverständnis" if args.vlm else "")
+        if args.vlm:  # Modell mit Bildverständnis (openvino_language_model.xml + vision_embeddings)
+            pipe = ov_genai.VLMPipeline(args.model, args.device, **cfg)
+            STATE["vlm"] = True
+        else:
+            pipe = ov_genai.LLMPipeline(args.model, args.device, cfg)
         STATE["pipe"] = pipe
         STATE["status"] = "ready"
         STATE["loaded_at"] = time.time()
@@ -117,6 +122,43 @@ def _flatten(content: Any) -> str:
     return str(content or "")
 
 
+def _image_tensor(url: str) -> Any:
+    """data:image/...;base64,... -> ov.Tensor (1 x H x W x 3, uint8) für VLMPipeline."""
+    import base64
+    import io
+
+    import numpy as np
+    import openvino as ov
+    from PIL import Image
+
+    raw = base64.b64decode(url.split(",", 1)[1] if url.startswith("data:") else url)
+    img = Image.open(io.BytesIO(raw)).convert("RGB")
+    if max(img.size) > 1792:  # sehr grosse Fotos verkleinern (Speicher, Tempo)
+        img.thumbnail((1792, 1792))
+    return ov.Tensor(np.array(img, dtype=np.uint8)[None])
+
+
+def _vlm_messages(raw: list[dict[str, Any]]) -> tuple[list[dict[str, str]], list[Any]]:
+    """OpenAI-Nachrichten mit Bildern -> Text mit Bild-Markern (<ov_genai_image_N>, über den ganzen Chat
+    durchnummeriert) + Liste der Bilder in derselben Reihenfolge."""
+    msgs: list[dict[str, str]] = []
+    images: list[Any] = []
+    for m in raw:
+        c = m.get("content")
+        tags = ""
+        if isinstance(c, list):
+            for part in c:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    url = (part.get("image_url") or {}).get("url") if isinstance(part.get("image_url"), dict) \
+                        else part.get("image_url")
+                    if isinstance(url, str) and url:
+                        images.append(_image_tensor(url))
+                        tags += f"<ov_genai_image_{len(images) - 1}>"
+        text = _flatten(c)
+        msgs.append({"role": m.get("role", "user"), "content": (tags + "\n" + text) if tags else text})
+    return msgs, images
+
+
 def _make_config(pipe: Any, body: dict[str, Any]) -> Any:
     cfg = pipe.get_generation_config()
     cfg.max_new_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 1024)
@@ -136,7 +178,7 @@ def _make_config(pipe: Any, body: dict[str, Any]) -> Any:
 
 
 def _worker(messages: list[dict[str, str]], body: dict[str, Any], q: "queue.Queue[tuple[str, Any]]",
-            cancel_ev: threading.Event) -> None:
+            cancel_ev: threading.Event, images: list[Any] | None = None) -> None:
     import openvino_genai as ov_genai
 
     with GEN_LOCK:
@@ -153,6 +195,8 @@ def _worker(messages: list[dict[str, str]], body: dict[str, Any], q: "queue.Queu
                 history.set_extra_context(extra)
             # Denk-Budget: nach so vielen Tokens im <think>-Block wird das Nachdenken beendet
             budget = int(body.get("thinking_budget_tokens") or -1)
+            if STATE["vlm"]:
+                budget = -1  # Bildmodelle: Denk-Budget nicht unterstützt (zweiter Durchlauf bräuchte die Bilder)
             tok = pipe.get_tokenizer()
             prompt_text = ""
             if budget >= 0:
@@ -191,7 +235,10 @@ def _worker(messages: list[dict[str, str]], body: dict[str, Any], q: "queue.Queu
                     return ov_genai.StreamingStatus.STOP
                 return status
 
-            res = pipe.generate(history, cfg, streamer)
+            if STATE["vlm"]:
+                res = pipe.generate(history, images=images or [], generation_config=cfg, streamer=streamer)
+            else:
+                res = pipe.generate(history, cfg, streamer)
             if think["hit"] and not cancel_ev.is_set():
                 # Nachdenken beenden und die eigentliche Antwort erzeugen lassen
                 close = "\n\n" + str(body.get("reasoning_budget_message") or "Genug überlegt.") + "\n</think>\n\n"
@@ -233,14 +280,24 @@ async def chat_completions(request: Request) -> Any:
     if STATE["status"] != "ready":
         return JSONResponse({"error": {"message": "Modell ist noch nicht geladen"}}, status_code=503)
     body = await request.json()
-    messages = [{"role": m.get("role", "user"), "content": _flatten(m.get("content"))}
-                for m in body.get("messages", [])]
+    images: list[Any] = []
+    if STATE["vlm"]:
+        try:
+            messages, images = _vlm_messages(body.get("messages", []))
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"error": {"message": f"Bild konnte nicht gelesen werden: {exc}"}}, status_code=400)
+    else:
+        if any(isinstance(m.get("content"), list) and any(isinstance(p, dict) and p.get("type") == "image_url"
+                                                          for p in m["content"]) for m in body.get("messages", [])):
+            return JSONResponse({"error": {"message": "image input is not supported by this model"}}, status_code=400)
+        messages = [{"role": m.get("role", "user"), "content": _flatten(m.get("content"))}
+                    for m in body.get("messages", [])]
     stream = bool(body.get("stream"))
     q: "queue.Queue[tuple[str, Any]]" = queue.Queue()
     # Läuft schon eine Antwort (z. B. aus einem anderen Chat), wartet diese Anfrage, bis das Modell frei ist.
     # Trennt ein Client die Verbindung, wird seine Anfrage sofort abgebrochen (siehe gen(): finally).
     cancel_ev = threading.Event()
-    threading.Thread(target=_worker, args=(messages, body, q, cancel_ev), daemon=True).start()
+    threading.Thread(target=_worker, args=(messages, body, q, cancel_ev, images), daemon=True).start()
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
     loop = asyncio.get_running_loop()
@@ -292,6 +349,7 @@ def main() -> None:
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--cache-dir", default="cache/openvino")
     ap.add_argument("--name", default="")
+    ap.add_argument("--vlm", action="store_true", help="Modell mit Bildverständnis (VLMPipeline)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     STATE["name"] = args.name or os.path.basename(args.model.rstrip("/\\"))

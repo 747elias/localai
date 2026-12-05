@@ -156,13 +156,13 @@ def list_models() -> dict[str, Any]:
         st = sts.get(m["id"]) or {}
         avail_m = avail + (st.get("rss") or 0)  # dieses Modell selbst neu laden: sein Speicher wird frei
         ctx = 4096 if m["format"] == "openvino" else 8192
-        if m.get("kind") == "image":  # Gewichte + Zwischenergebnisse beim Erzeugen (grob)
+        if m.get("kind") in ("image", "video"):  # Gewichte + Zwischenergebnisse beim Erzeugen (grob)
             need = int(m["size"] * 1.25 + 1.5 * 1024 ** 3)
         else:
             need = models.ram_need(m["size"] + (m.get("mmproj_size") or 0), ctx, m["format"])
         m["ram_need"] = need
         m["ram_light"] = models.ram_light(need, avail_m)
-        if m["format"] == "gguf":
+        if m["format"] == "gguf" and m.get("kind") not in ("image", "video"):
             moe = models.moe_fraction(m.get("experts"), m.get("experts_used"), m["name"])
             m["moe"] = moe is not None
             m["ssd"] = {c: models.ssd_estimate(m["size"], c, avail_m, moe) for c in (2048, 4096, 8192, 16384, 32768)}
@@ -175,6 +175,10 @@ def list_models() -> dict[str, Any]:
             "disk": models.disk_summary()}
 
 
+def _avail_key(m: dict[str, Any]) -> str:
+    return "gguf_media" if m["format"] == "gguf" and m.get("kind") in ("image", "video") else m["format"]
+
+
 @app.post("/api/models/load")
 def load_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     m = models.get(str(payload.get("id", "")))
@@ -182,11 +186,14 @@ def load_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         raise HTTPException(404, "Modell nicht gefunden.")
     if not m.get("complete", True):
         raise HTTPException(400, "Das Modell ist unvollständig (es fehlen Teildateien). Bitte erneut herunterladen.")
-    allowed = ["CPU", "GPU"] if m["format"] == "gguf" or m.get("kind") == "image" else ["CPU", "GPU", "NPU"]
+    if m.get("sd_supported") is False:
+        raise HTTPException(400, m.get("sd_unsupported_text") or "Dieses Bildmodell wird nicht unterstützt.")
+    allowed = ["CPU", "GPU"] if m["format"] == "gguf" or m.get("kind") in ("image", "video") or m.get("vlm") \
+        else ["CPU", "GPU", "NPU"]
     device = str(payload.get("device") or default_device(m["format"])).upper()
     if device not in allowed:
         raise HTTPException(400, f"Gerät {device} ist für dieses Format nicht möglich.")
-    avail = devices.device_availability()[m["format"]][device]
+    avail = devices.device_availability()[_avail_key(m)][device]
     if not avail["available"] and devices.snapshot()["detected"]:
         raise HTTPException(400, avail["reason"] or f"{device} ist nicht verfügbar.")
     ctx = int(payload.get("ctx") or (4096 if device == "NPU" else 8192))
@@ -321,11 +328,15 @@ def hf_filter_options() -> dict[str, Any]:
 def hf_files(repo: str, kind: str = "gguf") -> dict[str, Any]:
     res = hf.repo_files(repo, "gguf" if kind == "gguf" else "openvino")
     avail = devices.ram()["available"]
+    media = res.get("media")
     for e in res["entries"]:
-        need = models.ram_need(e["size"], 4096 if kind == "openvino" else 8192, kind)
+        if media:  # Bild-/Videomodell: Modell + Textencoder + VAE + Rechenpuffer
+            need = int((e["size"] + media.get("extra_total", 0)) * 1.1) + (2 << 30 if media["mode"] == "video" else 1 << 30)
+        else:
+            need = models.ram_need(e["size"], 4096 if kind == "openvino" else 8192, kind)
         e["ram_need"] = need
         e["ram_light"] = models.ram_light(need, avail)
-        if kind == "gguf":
+        if kind == "gguf" and not media:
             e["ssd"] = models.ssd_estimate(e["size"], 4096, avail, models.moe_fraction(name=repo + " " + e["name"]))
     res["ram_available"] = avail
     res["ram_total"] = devices.ram()["total"]
@@ -597,7 +608,9 @@ async def chat(payload: dict[str, Any] = Body(...)) -> Any:
 
 # --------------------------------------------------------------------------- Bilder erzeugen (Text → Bild, Bild → Bild)
 IMAGES_DIR = DATA_DIR / "images"  # erzeugte Bilder (Laufzeitdaten, bleiben bei Updates erhalten)
-IMAGE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}\.png$")
+IMAGE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}\.(png|webm|mp4|webp|avi)$")
+MEDIA_TYPES = {"png": "image/png", "webm": "video/webm", "mp4": "video/mp4", "webp": "image/webp",
+               "avi": "video/x-msvideo"}
 
 
 def _start_image_job(eng: Any, base: str, payload: dict[str, Any]) -> StreamingResponse:
@@ -614,7 +627,7 @@ def _start_image_job(eng: Any, base: str, payload: dict[str, Any]) -> StreamingR
         raise HTTPException(400, "Bitte beschreiben, was auf dem Bild zu sehen sein soll.")
     opts = payload.get("image_opts") if isinstance(payload.get("image_opts"), dict) else {}
     req: dict[str, Any] = {"prompt": prompt[:2000]}
-    for k in ("width", "height", "steps", "seed", "guidance", "negative_prompt", "strength"):
+    for k in ("width", "height", "steps", "seed", "guidance", "negative_prompt", "strength", "frames", "fps"):
         if opts.get(k) not in (None, ""):
             req[k] = opts[k]
     img = payload.get("image")
@@ -684,6 +697,18 @@ async def _produce_image(job: ChatJob, base: str, req: dict[str, Any]) -> None:
                                   "seed": ev.get("seed"), "guidance": ev.get("guidance"),
                                   "seconds": ev.get("seconds"), "prompt": req["prompt"],
                                   "image_to_image": bool(req.get("image"))})
+                    elif typ == "video":
+                        IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+                        ext = str(ev.get("format") or "webm").lower()
+                        ext = ext if ext in MEDIA_TYPES and ext != "png" else "webm"
+                        name = f"{job.id}.{ext}"
+                        (IMAGES_DIR / name).write_bytes(base64.b64decode(ev.get("data") or ""))
+                        got_image = True
+                        job.push({"type": "video", "url": f"/api/images/{name}", "mime": MEDIA_TYPES[ext],
+                                  "width": ev.get("width"), "height": ev.get("height"), "steps": ev.get("steps"),
+                                  "seed": ev.get("seed"), "guidance": ev.get("guidance"), "fps": ev.get("fps"),
+                                  "frames": ev.get("frames"), "seconds": ev.get("seconds"), "prompt": req["prompt"],
+                                  "image_to_image": bool(req.get("image"))})
                     elif typ == "error":
                         job.push({"type": "error", "message": _friendly_image_error(str(ev.get("message") or ""))})
                         return
@@ -714,9 +739,12 @@ async def _produce_image(job: ChatJob, base: str, req: dict[str, Any]) -> None:
 
 def _friendly_image_error(msg: str) -> str:
     low = msg.lower()
-    if "out of memory" in low or "bad_alloc" in low or "failed to allocate" in low:
-        return "Nicht genug Speicher für dieses Bild. Kleinere Bildgrösse wählen oder ein anderes Modell entladen."
-    return "Das Bild konnte nicht erzeugt werden: " + msg[:400]
+    if "out of memory" in low or "bad_alloc" in low or "failed to allocate" in low or "outofdevicememory" in low:
+        return ("Nicht genug Speicher. Kleinere Bildgrösse (bzw. kürzeres Video) wählen oder ein anderes Modell "
+                "entladen.")
+    if "startbild" in low:
+        return msg
+    return "Erzeugen fehlgeschlagen: " + msg[:400]
 
 
 @app.get("/api/images/{name}")
@@ -724,7 +752,8 @@ def get_image(name: str) -> Any:
     from fastapi.responses import FileResponse
     if not IMAGE_NAME_RE.match(name) or not (IMAGES_DIR / name).is_file():
         raise HTTPException(404, "Bild nicht gefunden (gelöscht?).")
-    return FileResponse(IMAGES_DIR / name, media_type="image/png", headers={"Cache-Control": "max-age=86400"})
+    return FileResponse(IMAGES_DIR / name, media_type=MEDIA_TYPES[name.rsplit(".", 1)[1]],
+                        headers={"Cache-Control": "max-age=86400"})
 
 
 @app.post("/api/images/delete")
@@ -737,6 +766,22 @@ def delete_images(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
             (IMAGES_DIR / name).unlink(missing_ok=True)
             n += 1
     return {"ok": True, "deleted": n}
+
+
+# --------------------------------------------------------------------------- Dateien im Chat
+@app.post("/api/files/extract")
+async def files_extract(request: Request, name: str = Query("datei.txt")) -> dict[str, Any]:
+    """Text aus einer hochgeladenen Datei lesen (PDF, Word, Excel, PowerPoint, OpenDocument, Text, Code)."""
+    from . import extract
+    raw = await request.body()
+    if len(raw) > 60 * 1024 * 1024:
+        raise HTTPException(413, "Die Datei ist zu gross (max. 60 MB).")
+    if not raw:
+        raise HTTPException(400, "Die Datei ist leer.")
+    try:
+        return await asyncio.to_thread(extract.extract, name[:200], raw)
+    except extract.ExtractError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.get("/api/chat/jobs")
@@ -1074,6 +1119,37 @@ def _update_worker(parts: list[str]) -> None:
                     UPDATE["message"] = ""
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"llama.cpp: {exc}")
+                _ulog(errors[-1])
+        # stable-diffusion.cpp (GGUF-Bild-/Videomodelle): nur aktualisieren, wenn schon installiert
+        sd_inst = [k for k in engines.SD_KINDS if engines.engine_info(k)]
+        if "llamacpp" in parts and sd_inst:
+            UPDATE["step"] = "Neueste stable-diffusion.cpp-Version ermitteln"
+            try:
+                rel = engines.latest_sd_release()
+                _ulog(f"Neueste stable-diffusion.cpp-Version: {rel['tag']}")
+                for kind in sd_inst:
+                    cur = engines.engine_info(kind)
+                    label = engines.ENGINE_KINDS[kind]["label"]
+                    if cur and cur.get("tag") == rel["tag"]:
+                        results.append(f"{label}: bereits aktuell ({rel['tag']})")
+                        _ulog(results[-1])
+                        continue
+                    UPDATE["step"] = f"{label} herunterladen"
+
+                    def cb2(done: int, total: int) -> None:
+                        UPDATE["progress"] = (done / total) if total else None
+                        UPDATE["message"] = f"{done / 1e6:.0f} / {total / 1e6:.0f} MB" if total else f"{done / 1e6:.0f} MB"
+
+                    try:
+                        info = engines.install(kind, rel, cb2)
+                        results.append(f"{label}: aktualisiert auf {info['tag']}")
+                    except engines.EngineError as exc:
+                        errors.append(f"{label}: {exc}")
+                    _ulog((results + errors)[-1])
+                    UPDATE["progress"] = None
+                    UPDATE["message"] = ""
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"stable-diffusion.cpp: {exc}")
                 _ulog(errors[-1])
         if "openvino" in parts:
             UPDATE["step"] = "openvino-genai aktualisieren (uv)"

@@ -173,17 +173,27 @@ auf CPU, GPU oder NPU. Nichts geht ins Internet.
 
 ## Bilder erzeugen (Text → Bild, Bild → Bild)
 
-Bildmodelle erzeugen im **Chat** Bilder aus einer Beschreibung, lokal auf CPU oder GPU.
+Bildmodelle erzeugen im **Chat** Bilder aus einer Beschreibung, lokal auf CPU oder GPU – egal ob
+**OpenVINO** oder **GGUF**.
 
-1. **Herunterladen**: unter *Modelle finden → OpenVINO*. Unter *Empfohlen* stehen zwei Bildmodelle:
+1. **Herunterladen**: unter *Modelle finden*. Unter *Empfohlen* stehen drei Bildmodelle:
    * **🎨 LCM Dreamshaper v7** (1,1 GB): schnell, nur 4 Schritte, 512 × 512.
      Hier gemessen: ca. 12 s pro Bild auf der CPU, auf der GPU schneller.
    * **🎨 Stable Diffusion XL** (3,5 GB): detaillierter, 1024 × 1024, aber deutlich langsamer.
      Am besten auf der GPU.
+   * **🎨 Z-Image Turbo** (GGUF, 3,9 GB + 2,8 GB Zusatzdateien): sehr gute, fotorealistische Bilder.
 
-   Weitere findest du mit *Typ „Text → Bild“*: Grün markierte („im Chat nutzbar“) funktionieren.
-   Unterstützt sind OpenVINO-Bildmodelle (Stable Diffusion 1.5/2/XL/3, LCM, FLUX.1 …).
-   GGUF-Bildmodelle gehen nicht.
+   Weitere findest du mit *Typ „Text → Bild“* (bei OpenVINO **und** GGUF): Grün markierte
+   („im Chat nutzbar“) funktionieren.
+   * **OpenVINO**: Stable Diffusion 1.5/2/XL/3, LCM, FLUX.1 …
+   * **GGUF** (läuft mit [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)):
+     Stable Diffusion 1.x/2.x/XL und SD-Turbo als Einzeldatei, Z-Image (Turbo), FLUX.1 schnell/dev,
+     FLUX.2 klein. Die **Engine** und nötige **Zusatzdateien** (Textencoder, VAE) lädt LocalAI beim ersten
+     *Laden* automatisch herunter (einmalig, Fortschritt auf der Modellkarte). Die Karte zeigt vorher, was
+     fehlt und wie gross es ist. Unbekannte GGUF-Bildmodelle (z. B. SD 3.5, Qwen-Image) sind als
+     „nicht unterstützt“ markiert.
+     Hier gemessen (SD-Turbo GGUF, schwache Test-CPU mit 4 Kernen): ca. 40 s pro Bild – auf dem Laptop und
+     besonders auf der GPU (Vulkan) deutlich schneller.
 2. **Laden**: unter *Meine Modelle* (Markierung **🎨 Text → Bild**), Gerät **GPU** oder **CPU**.
    Ein Bildmodell kann zusätzlich zu einem Chatmodell geladen sein.
 3. **Im Chat** oben bei *🤖 Modell* das Bildmodell (🎨) wählen und beschreiben, was auf dem Bild sein soll.
@@ -204,6 +214,40 @@ Bildmodelle erzeugen im **Chat** Bilder aus einer Beschreibung, lokal auf CPU od
      Beim ersten Mal wird dafür ein zweiter Teil des Modells geladen (braucht zusätzlich RAM).
 * Die Bilder liegen in `data\images\` und bleiben bei Updates erhalten.
   Löscht man den Chat, werden auch seine Bilder gelöscht.
+
+## Videos erzeugen (Text → Video, Bild → Video)
+
+Videomodelle funktionieren wie Bildmodelle: laden, im Chat auswählen (🎬) und beschreiben, was im Video
+passieren soll. Mit 📎 ein Startbild anhängen = **Bild → Video** (je nach Modell).
+
+* **GGUF**: Wan 2.1 (T2V 1.3B/14B, I2V – braucht ein Startbild) und **Wan 2.2 TI2V 5B** (Text oder
+  Startbild, unter *Empfohlen*). Textencoder (UMT5, 3,7 GB) und VAE werden beim ersten Laden automatisch
+  geladen.
+* **OpenVINO**: LTX-Video (z. B. `rahmanbazarov/LTX-Video-int8-ov`, *Typ „Video“*).
+* Über dem Eingabefeld: **Grösse**, **Schritte**, **Seed** und **Länge (Bilder)**. Mehr Bilder = längeres
+  Video, aber deutlich langsamer.
+* **Video ist sehr rechenintensiv**: auf der GPU einige Minuten pro Video, auf der CPU sehr langsam.
+  Zum Ausprobieren eine kleine Grösse und wenige Bilder wählen.
+* Das Video erscheint im Chat mit Abspielknopf, **⬇ Speichern** und **🎲 Seed übernehmen**.
+  Format: WebM (GGUF) bzw. animiertes WebP (OpenVINO). Gespeichert in `data\images\`.
+
+## Dateien und Bilder im Chat anhängen
+
+Mit **📎** (oder per Drag & Drop bzw. Einfügen mit Strg+V) lassen sich Dateien anhängen – auch mehrere.
+
+* **Dokumente** (alle Chatmodelle): PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), OpenDocument
+  (.odt/.ods/.odp), RTF sowie Text- und Code-Dateien (.txt, .md, .csv, .json, .py, .js …).
+  LocalAI liest den **Text** aus und gibt ihn dem Modell zusammen mit deiner Frage („Fasse zusammen“,
+  „Was steht auf Seite 3?“). Bilder in Dokumenten und eingescannte PDFs werden nicht gelesen.
+  Ist die Datei grösser als die Kontextgrösse des Modells, warnt LocalAI – dann eine grössere
+  Kontextgrösse wählen. Alte Formate (.doc/.xls/.ppt) bitte als .docx/.xlsx/.pptx oder PDF speichern.
+* **Bilder** (Fotos, Screenshots): nur mit Modellen mit **Bildverständnis** (👁 im Chat):
+  * **GGUF** mit `mmproj`-Datei (z. B. Gemma 3, Qwen-VL)
+  * **OpenVINO**-Modelle mit Bildverständnis (VLM, z. B. *Qwen3-VL 4B* unter *Empfohlen*, Qwen3.5, Gemma 3/4,
+    Phi-3.5-vision, InternVL, MiniCPM-V). Laufen auf CPU oder GPU. Hier getestet: Qwen3.5-0.8B erkennt
+    einen roten Kreis richtig.
+* Bei **Bild- und Videomodellen** ist ein angehängtes Bild die Vorlage (Bild → Bild bzw. Bild → Video).
+* Was das gewählte Modell nicht kann, lässt sich nicht anhängen (📎 zeigt dann nur passende Dateien).
 
 ## Erstes Modell zum Testen
 
@@ -273,7 +317,9 @@ dann bei Bedarf direkt von der SSD.
 |---|---|---|
 | GGUF (`.gguf`) | llama.cpp (`llama-server.exe`) | CPU, GPU (Vulkan) |
 | OpenVINO IR (`openvino_model.xml`) | OpenVINO GenAI (`ov_server.py`) | CPU, GPU, NPU |
-| OpenVINO-Bildmodell (`model_index.json`) | OpenVINO GenAI (`image_server.py`) | CPU, GPU |
+| OpenVINO-Bild-/Videomodell (`model_index.json`) | OpenVINO GenAI (`image_server.py`) | CPU, GPU |
+| OpenVINO mit Bildverständnis (`openvino_language_model.xml`) | OpenVINO GenAI VLM (`ov_server.py`) | CPU, GPU |
+| GGUF-Bild-/Videomodell (SD, Z-Image, FLUX, Wan) | stable-diffusion.cpp (`sd-server`, über `sd_server.py`) | CPU, GPU (Vulkan) |
 
 * **NPU**: braucht Modelle mit **symmetrischer INT4-Quantisierung**, am besten kanalweise
   (meist „int4-cw“ im Namen). LocalAI liest die Quantisierung aus dem Modell und zeigt, ob es NPU-tauglich ist.
@@ -292,6 +338,8 @@ main\
   models\gguf\<owner>--<repo>\...        heruntergeladene GGUF-Modelle
   models\openvino\<owner>--<repo>\...    heruntergeladene OpenVINO-Modelle
   engines\llamacpp-cpu\, engines\llamacpp-vulkan\
+  engines\sdcpp-cpu\, engines\sdcpp-vulkan\   stable-diffusion.cpp (GGUF-Bilder/-Videos, wird bei Bedarf geladen)
+  models\sd-components\   Zusatzdateien für GGUF-Bild-/Videomodelle (Textencoder, VAE)
   cache\                OpenVINO-Kompilate (GPU/NPU) und Hugging-Face-Zwischendateien
   logs\                 server.log, engine.log (+ engine-2.log … pro weiterem Modell), voice.log, downloads.log, update.log, selfupdate.log, start.log
   data\config.json      Einstellungen (HF-Token, RAM-Reserve, Favoriten, Notizen, Spracheingabe)
@@ -386,6 +434,8 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   Fortschritt und Abbrechen laufen über den Callback der Pipeline (Server-Sent Events wie beim Chat).
   Die Erzeugung läuft im Server weiter, auch wenn die Seite neu geladen wird. Das fertige PNG wird in
   `data/images/<auftrag>.png` gespeichert; im Chat steht nur der Link dazu.
+  Videomodelle (LTX-Video) nutzen `Text2VideoPipeline` bzw. `Image2VideoPipeline`; das Ergebnis wird als
+  animiertes WebP gespeichert (Anzahl Bilder wird auf 8n+1 gerundet).
   Standardwerte je Modellart (aus `model_index.json`):
   * LCM: 4 Schritte, 512 × 512
   * SDXL/SD3: 25–28 Schritte, 1024 × 1024
@@ -425,8 +475,22 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   Ende geprüft. Anzahl Verbindungen änderbar über die Umgebungsvariable `LOCALAI_DL_CONNECTIONS`.
   Fortschritt/Geschwindigkeit/Restzeit meldet der Download-Prozess; Warteschlange, immer ein
   Download gleichzeitig. Mehrteilige GGUF-Dateien (`-00001-of-0000N`) gelten als EIN Eintrag.
-  OpenVINO-Repos werden vollständig geladen. Bild-/Multimodal-OpenVINO-Modelle (VLM) werden erkannt
-  und als „nicht unterstützt“ markiert, weil der Chat `LLMPipeline` (Text) nutzt.
+  OpenVINO-Repos werden vollständig geladen. OpenVINO-Modelle mit Bildverständnis (VLM) werden mit
+  `VLMPipeline` geladen; Audio-/Omni-Modelle sind als „nicht unterstützt“ markiert.
+* **GGUF-Bilder/-Videos** (`app/sdcpp.py`, `app/sd_server.py`): GGUF-Dateien ohne Tokenizer werden anhand
+  der Tensornamen erkannt (`model.diffusion_model` + VAE = SD-Einzeldatei, `double_blocks` = FLUX,
+  `cap_embedder` = Z-Image, `patch_embedding` = Wan …) und einer Modellfamilie zugeordnet. Jede Familie kennt
+  ihre Standardwerte und Zusatzdateien (Textencoder/VAE von Hugging Face, `models/sd-components/`,
+  Download mit Fortsetzen). `sd_server.py` installiert beim ersten Laden die passende
+  stable-diffusion.cpp-Version (GitHub-Release, CPU oder Vulkan), lädt fehlende Zusatzdateien (Fortschritt
+  über `/health`), startet `sd-server` auf einem freien Port (nur 127.0.0.1) und übersetzt dessen
+  Auftrags-API (`/sdcpp/v1/img_gen`, `/vid_gen`, `/jobs/{id}`) in dieselben Server-Sent Events wie
+  `image_server.py`. Videos: WebM (sonst MP4/WebP). Die Engine wird beim Engine-Update mit aktualisiert.
+* **Bildverständnis mit OpenVINO** (`ov_server.py --vlm`): `VLMPipeline` mit `ChatHistory`; angehängte Bilder
+  werden als `ov.Tensor` übergeben und im Text mit `<ov_genai_image_N>` markiert.
+* **Dateien im Chat** (`app/extract.py`, `POST /api/files/extract`): Text aus PDF (pypdf), docx/pptx/xlsx/
+  odt/ods/odp (direkt aus dem ZIP/XML), RTF und Textdateien; höchstens 60 MB bzw. 400 000 Zeichen. Der Text
+  wird der Nachricht vorangestellt („Datei: name“ + Inhalt); im Chatverlauf steht nur der Dateiname.
 * **SSD-Modus** (Technik): llama-server mit `--load-mode mmap` (Datei nur einblenden; das Betriebssystem
   lädt fehlende Seiten bei Bedarf und verdrängt selten genutzte – die Automatik schaltet mmap bei manchen
   GPU-Backends sonst ab), `--no-repack` (sonst kopiert llama.cpp Gewichte für die CPU in eigenen RAM und

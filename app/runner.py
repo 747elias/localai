@@ -151,7 +151,7 @@ class Engine:
         st["last_used"] = self.last_used
         if st["state"] == "loading":
             st.update(self._eta())
-        for k in ("_w_first", "_w_done", "_p"):
+        for k in ("_w_first", "_w_done", "_p", "_dl"):
             st.pop(k, None)
         return st
 
@@ -222,7 +222,7 @@ class Engine:
                                "format": model["format"], "device": device, "ctx": ctx,
                                "ngl": ngl, "started_at": time.time(), "ssd": ssd,
                                "size": int(model.get("size") or 0), "stage": "Engine starten",
-                               "kind": model.get("kind") or "chat"})
+                               "kind": "image" if model.get("kind") in ("image", "video") else "chat"})
         threading.Thread(target=self._load_worker, args=(gen, model, device, ctx, ngl, use_mmproj, ssd),
                          daemon=True, name="engine-load").start()
 
@@ -258,6 +258,16 @@ class Engine:
                    use_mmproj: bool, port: int,
                    ssd: dict[str, Any] | None = None) -> tuple[list[str], Path, dict[str, str]]:
         env = dict(os.environ)
+        if model["format"] == "gguf" and model.get("kind") in ("image", "video"):
+            # GGUF-Bild-/Videomodell: Adapter um stable-diffusion.cpp (lädt Engine + Zusatzdateien selbst)
+            if not model.get("sd_family"):
+                raise RuntimeError(model.get("sd_unsupported_text") or "Dieses Bildmodell wird nicht unterstützt.")
+            cmd = [python_exe(), "-m", "app.sd_server", "--model", model["path"], "--family", model["sd_family"],
+                   "--device", "GPU" if device == "GPU" else "CPU", "--port", str(port), "--name", model["name"]]
+            env["HF_HOME"] = str(HF_HOME_DIR)
+            env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            return cmd, ROOT, env
         if model["format"] == "gguf":
             kind = "vulkan" if device == "GPU" else "cpu"
             exe = engines.engine_exe(kind)
@@ -278,12 +288,14 @@ class Engine:
         # OpenVINO
         ov_dev = devices.ov_device_id(device)
         cache = OV_CACHE_DIR / device.split(".")[0]
-        if model.get("kind") == "image":
+        if model.get("kind") in ("image", "video"):
             cmd = [python_exe(), "-m", "app.image_server", "--model", model["path"], "--device", ov_dev,
                    "--port", str(port), "--cache-dir", str(cache / "image"), "--name", model["name"]]
         else:
             cmd = [python_exe(), "-m", "app.ov_server", "--model", model["path"], "--device", ov_dev,
                    "--port", str(port), "--ctx", str(ctx), "--cache-dir", str(cache), "--name", model["name"]]
+            if model.get("vlm"):
+                cmd.append("--vlm")
         env["HF_HOME"] = str(HF_HOME_DIR)
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
@@ -309,12 +321,18 @@ class Engine:
                 self._fail(gen, f"Engine konnte nicht gestartet werden: {exc}", "")
                 return
             self._proc = p
+            sd = model["format"] == "gguf" and model.get("kind") in ("image", "video")
             self.state.update({"port": port, "pid": p.pid,
-                               "engine": "llama.cpp" if model["format"] == "gguf" else "OpenVINO GenAI",
-                               "vision": bool(model["format"] == "gguf" and use_mmproj and model.get("mmproj"))})
-        if model["format"] == "gguf":
+                               "engine": "stable-diffusion.cpp" if sd else
+                               "llama.cpp" if model["format"] == "gguf" else "OpenVINO GenAI",
+                               "vision": bool(model.get("vlm") or (model["format"] == "gguf" and use_mmproj
+                                                                   and model.get("mmproj")))})
+        py_server = model["format"] == "openvino" or model.get("kind") in ("image", "video")
+        if not py_server:
             threading.Thread(target=self._follow_progress, args=(gen, port), daemon=True,
                              name="load-progress").start()
+        elif model["format"] == "gguf":
+            self.state["stage"] = "Engine starten"
         else:
             dev = device.upper()
             self.state["stage"] = ("Modell für die NPU kompilieren (beim ersten Mal einige Minuten)" if dev.startswith("NPU")
@@ -347,12 +365,30 @@ class Engine:
                             key = self._load_key()
                         log.info("Modell bereit: %s auf %s (Port %s) nach %.1f s", model["name"], device, port, total)
                         try:
-                            stats.record_load(model["id"], key, total, (wd - st0) if wd else None)
+                            if not self.state.get("_dl"):  # Ladezeit ohne einmalige Downloads merken
+                                stats.record_load(model["id"], key, total, (wd - st0) if wd else None)
                         except Exception:  # noqa: BLE001
                             log.exception("Ladezeit speichern")
                         self._read_caps(gen, port)
                         return
-                    if r.status_code == 500 and model["format"] == "openvino":
+                    if r.status_code == 503 and py_server:
+                        # Fortschritt vom Python-Server (z. B. Engine/Zusatzdateien herunterladen)
+                        try:
+                            d = r.json()
+                        except ValueError:
+                            d = {}
+                        if d.get("stage"):
+                            if d["stage"] != self.state.get("stage"):
+                                self.state["_w_first"] = time.time()  # neuer Abschnitt -> Restzeit neu schätzen
+                            self.state["stage"] = str(d["stage"])
+                            if d.get("progress") is not None:
+                                self.state["_p"] = float(d["progress"])
+                            else:
+                                self.state.pop("_p", None)
+                            if d.get("downloading"):
+                                self.state["_dl"] = True
+                                deadline = time.time() + LOAD_TIMEOUT  # Download darf dauern
+                    if r.status_code == 500 and py_server:
                         try:
                             err = r.json().get("error") or ""
                         except ValueError:
@@ -426,7 +462,9 @@ class Engine:
             with self._lock:
                 if gen == self._gen:
                     self.state["image"] = {"defaults": info.get("defaults") or {}, "class": info.get("class") or "",
-                                           "image_to_image": bool(info.get("image_to_image"))}
+                                           "image_to_image": bool(info.get("image_to_image")),
+                                           "video": bool(info.get("video")),
+                                           "needs_image": bool(info.get("needs_image"))}
             return
         try:
             r = httpx.get(f"http://127.0.0.1:{port}/props", timeout=5, trust_env=False)

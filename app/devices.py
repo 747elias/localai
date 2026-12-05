@@ -127,7 +127,18 @@ def device_availability() -> dict[str, dict[str, dict[str, Any]]]:
     else:
         gguf_gpu = {"available": False, "reason": vk.get("reason") or "Keine Vulkan-GPU gefunden"}
 
+    # GGUF-Bild-/Videomodelle (stable-diffusion.cpp): die Engine wird beim ersten Laden automatisch geladen
+    if gguf_gpu["available"]:
+        media_gpu = gguf_gpu
+    elif ov is not None and any(i == "GPU" or i.startswith("GPU.") for i in ids):
+        media_gpu = {"available": True, "reason": ""}
+    elif vk is not None and vk.get("ok"):
+        media_gpu = {"available": True, "reason": ""}
+    else:
+        media_gpu = {"available": False, "reason": "Keine GPU gefunden" if ov is not None else
+                     "Geräteerkennung läuft noch ..."}
     return {
+        "gguf_media": {"CPU": {"available": True, "reason": ""}, "GPU": media_gpu},
         "gguf": {
             "CPU": {"available": cpu_engine, "reason": "" if cpu_engine else
                     "llama.cpp-CPU-Engine fehlt (Einstellungen > Engines aktualisieren)"},

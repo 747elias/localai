@@ -9,7 +9,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from . import config
+from . import config, sdcpp
 from .paths import GGUF_DIR, MODELS_DIR, OV_DIR
 
 log = logging.getLogger("localai.models")
@@ -63,6 +63,8 @@ def gguf_metadata(path: Path) -> dict[str, Any]:
     out: dict[str, Any] = {}
     n_params = n_expert = 0
     tensors_ok = False
+    has_tok = False
+    prefixes: set[str] = set()
     try:
         with open(path, "rb") as f:
             if f.read(4) != b"GGUF":
@@ -102,6 +104,8 @@ def gguf_metadata(path: Path) -> dict[str, Any]:
                 v = read_val(t)
                 if k.endswith(wanted_suffix):
                     out[k] = v
+                if k.startswith("tokenizer.ggml."):
+                    has_tok = True
             # Tensor-Liste: Parameter zählen (Experten-Tensoren getrennt, für "aktive Parameter" bei MoE)
             for _ in range(min(n_tensors, 1_000_000)):
                 name = read_str()
@@ -114,6 +118,11 @@ def gguf_metadata(path: Path) -> dict[str, Any]:
                 n_params += cnt
                 if "_exps" in name:
                     n_expert += cnt
+                if len(prefixes) < 400:  # Bild-/Videomodelle erkennen (z. B. "model.diffusion_model")
+                    parts = name.split(".")
+                    prefixes.add(parts[0])
+                    if len(parts) > 2:
+                        prefixes.add(parts[0] + "." + parts[1])
             tensors_ok = True
     except Exception as exc:  # noqa: BLE001
         log.debug("GGUF-Metadaten nicht lesbar (%s): %s", path, exc)
@@ -129,6 +138,8 @@ def gguf_metadata(path: Path) -> dict[str, Any]:
         "expert_used_count": out.get(f"{arch}.expert_used_count"),
         "n_params": n_params if tensors_ok else None,
         "n_expert_params": n_expert if tensors_ok else None,
+        "has_tokenizer": has_tok,
+        "tensor_prefixes": sorted(prefixes),
     }
     _meta_cache[key] = res
     return res
@@ -203,7 +214,11 @@ def params_from_config(cfg: dict[str, Any]) -> dict[str, Any] | None:
 # --------------------------------------------------------------------------- OpenVINO-Metadaten
 def ov_quant_info(model_dir: Path) -> dict[str, Any]:
     """Quantisierung aus rt_info der openvino_model.xml lesen (steht am Dateiende)."""
-    xml = model_dir / "openvino_model.xml"
+    return ov_quant_info_file(model_dir / "openvino_model.xml")
+
+
+def ov_quant_info_file(xml: Path) -> dict[str, Any]:
+    model_dir = xml.parent
     info: dict[str, Any] = {"mode": "", "group_size": None, "label": "?", "npu": "unknown"}
     text = ""
     try:
@@ -294,6 +309,8 @@ IMAGE_CLASS_LABELS = {
     "StableDiffusionXLPipeline": "Stable Diffusion XL",
     "StableDiffusion3Pipeline": "Stable Diffusion 3",
     "FluxPipeline": "FLUX",
+    "LTXPipeline": "LTX-Video (Text → Video)",
+    "LTXImageToVideoPipeline": "LTX-Video (Bild → Video)",
 }
 
 
@@ -345,6 +362,45 @@ def scan() -> list[dict[str, Any]]:
                 pinfo = {"total": round(total / 1e9, 2), "active": round(active / 1e9, 2) if active else None,
                          "moe": bool(active), "approx": False}
             pinfo = pinfo or params_from_name(name) or params_from_name(repo)
+            diff = sdcpp.classify(meta, first.name, repo)
+            if diff:
+                fam = diff["family"]
+                comps = sdcpp.components_for(fam)
+                extra = sum(c["size"] for c in comps)
+                missing = sum(c["size"] for c in comps if not c["present"])
+                models.append({
+                    "id": "gguf:" + first.relative_to(GGUF_DIR).as_posix(),
+                    "format": "gguf",
+                    "kind": diff["mode"],
+                    "sd_family": fam,
+                    "sd_supported": fam is not None,
+                    "sd_unsupported_text": "" if fam else sdcpp.UNSUPPORTED_TEXT,
+                    "image_class": sdcpp.FAMILIES[fam]["label"] if fam else "",
+                    "components": comps,
+                    "components_missing": missing,
+                    "name": name,
+                    "repo": repo,
+                    "path": str(first),
+                    "folder": str(top),
+                    "files": [str(p) for p in parts],
+                    "parts": len(parts),
+                    "complete": complete,
+                    "quant": quant_from_name(first.name),
+                    "size": size + extra,
+                    "model_size": size,
+                    "mmproj": None,
+                    "mmproj_size": 0,
+                    "layers": None,
+                    "context_max": None,
+                    "architecture": sdcpp.FAMILIES[fam]["label"] if fam else (meta.get("architecture") or "Bildmodell"),
+                    "experts": None,
+                    "experts_used": None,
+                    "devices": ["CPU", "GPU"],
+                    "params": params_from_name(name) or params_from_name(repo),
+                    "disk": size,
+                    "added": max(p.stat().st_mtime for p in parts),
+                })
+                continue
             # mmproj im selben Ordner (oder im Repo-Ordner) bevorzugen
             mp = [x for x in mmprojs if x.parent == first.parent] or mmprojs
             mp.sort(key=lambda x: (0 if "f16" in x.name.lower() else 1, x.name))
@@ -395,10 +451,11 @@ def scan() -> list[dict[str, Any]]:
             q = dict(q, label=_ov_name_quant(folder.name))
         name = _repo_label(top, OV_DIR).split("/")[-1] if folder == top else folder.name
         size = _dir_size(folder)
+        video = "ltx" in cls.lower() or "video" in cls.lower() or cls.lower().startswith("wan")
         models.append({
             "id": "openvino:" + folder.relative_to(OV_DIR).as_posix(),
             "format": "openvino",
-            "kind": "image",
+            "kind": "video" if video else "image",
             "image_class": cls,
             "name": name,
             "repo": _repo_label(top, OV_DIR),
@@ -470,7 +527,49 @@ def scan() -> list[dict[str, Any]]:
             "architecture": arch,
             "devices": ["CPU", "GPU", "NPU"],
         })
-    # Ordner mit Modellen, die nicht als LLM erkennbar sind (z. B. VLM), als Hinweis
+    # ---- OpenVINO mit Bildverständnis (VLM: openvino_language_model.xml + vision_embeddings)
+    for xml in sorted(OV_DIR.rglob("openvino_language_model.xml")):
+        folder = xml.parent
+        if ".cache" in folder.parts or not any(folder.glob("openvino_vision_embeddings*_model.xml")):
+            continue
+        top = OV_DIR / folder.relative_to(OV_DIR).parts[0]
+        if (top / DOWNLOAD_MARKER).exists():
+            continue
+        q = ov_quant_info_file(xml)
+        try:
+            cfg = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = {}
+        tc = cfg.get("text_config") or cfg if isinstance(cfg, dict) else {}
+        name = _repo_label(top, OV_DIR).split("/")[-1] if folder == top else folder.name
+        size = _dir_size(folder)
+        models.append({
+            "id": "openvino:" + folder.relative_to(OV_DIR).as_posix(),
+            "format": "openvino",
+            "vlm": True,
+            "name": name,
+            "repo": _repo_label(top, OV_DIR),
+            "path": str(folder),
+            "folder": str(top),
+            "files": [],
+            "parts": 1,
+            "complete": True,
+            "quant": q["label"],
+            "quant_mode": q["mode"],
+            "group_size": q["group_size"],
+            "npu": "unknown",
+            "npu_text": "",
+            "size": size,
+            "disk": size,
+            "added": xml.stat().st_mtime,
+            "params": params_from_name(name) or params_from_name(_repo_label(top, OV_DIR))
+                      or params_from_config(cfg if isinstance(cfg, dict) else {}),
+            "mmproj": None,
+            "layers": None,
+            "context_max": (tc or {}).get("max_position_embeddings") if isinstance(tc, dict) else None,
+            "architecture": ((cfg.get("architectures") or [""])[0] if isinstance(cfg, dict) else ""),
+            "devices": ["CPU", "GPU"],
+        })
     return models
 
 
@@ -502,6 +601,8 @@ def unsupported_ov_folders() -> list[str]:
         if not any(top.rglob("openvino_model.xml")) and any(top.rglob("*.xml")):
             if any(top.rglob("openvino_encoder_model.xml")):
                 continue  # Spracheingabe-Modell (Whisper) -> Einstellungen, nicht "Meine Modelle"
+            if any(top.rglob("openvino_language_model.xml")) and any(top.rglob("openvino_vision_embeddings*_model.xml")):
+                continue  # Modell mit Bildverständnis (VLM) -> wird unterstützt
             out.append(top.name)
     return out
 

@@ -45,7 +45,26 @@ ENGINE_KINDS: dict[str, dict[str, Any]] = {
         "pattern_win": r"bin-win-vulkan-x64\.zip$",
         "pattern_linux": rf"bin-ubuntu-vulkan-{_ARCH}\.(zip|tar\.gz)$",
     },
+    # stable-diffusion.cpp (GGUF-Bild- und Videomodelle) - wird erst beim ersten Bildmodell geladen
+    "sd-cpu": {
+        "dir": ENGINES_DIR / "sdcpp-cpu",
+        "label": "stable-diffusion.cpp CPU",
+        "repo": "leejet/stable-diffusion.cpp",
+        "exe": "sd-server",
+        "pattern_win": r"bin-win-cpu-x64\.zip$",
+        "pattern_linux": r"bin-Linux-Ubuntu-[\d.]+-x86_64\.zip$",
+    },
+    "sd-vulkan": {
+        "dir": ENGINES_DIR / "sdcpp-vulkan",
+        "label": "stable-diffusion.cpp Vulkan (GPU)",
+        "repo": "leejet/stable-diffusion.cpp",
+        "exe": "sd-server",
+        "pattern_win": r"bin-win-vulkan-x64\.zip$",
+        "pattern_linux": r"bin-Linux-Ubuntu-[\d.]+-x86_64-vulkan\.zip$",
+    },
 }
+LLAMA_KINDS = ("cpu", "vulkan")
+SD_KINDS = ("sd-cpu", "sd-vulkan")
 
 VC_DLLS = ["msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll",
            "vcruntime140.dll", "vcruntime140_1.dll", "concrt140.dll", "vcomp140.dll"]
@@ -57,8 +76,8 @@ class EngineError(Exception):
     pass
 
 
-def server_exe_name() -> str:
-    return f"llama-server{EXE_SUFFIX}"
+def server_exe_name(kind: str = "cpu") -> str:
+    return f"{ENGINE_KINDS[kind].get('exe', 'llama-server')}{EXE_SUFFIX}"
 
 
 def engine_dir(kind: str) -> Path:
@@ -81,7 +100,7 @@ def engine_info(kind: str) -> dict[str, Any] | None:
         if cand.exists():
             exe = cand
     if exe is None and d.exists():
-        found = sorted(d.rglob(server_exe_name()))
+        found = sorted(d.rglob(server_exe_name(kind)))
         if found:
             exe = found[0]
     if exe is None:
@@ -112,7 +131,7 @@ def _short(exc: Exception) -> str:
     return f"{type(exc).__name__}: {str(exc)[:80]}"
 
 
-def has_assets(release: dict[str, Any], kinds: tuple[str, ...] = ("cpu", "vulkan")) -> bool:
+def has_assets(release: dict[str, Any], kinds: tuple[str, ...] = LLAMA_KINDS) -> bool:
     return all(any(re.search(_asset_pattern(k), a["name"]) and not a["name"].startswith("cudart")
                    for a in release.get("assets", [])) for k in kinds)
 
@@ -226,6 +245,56 @@ def latest_release(client: httpx.Client | None = None, kinds: tuple[str, ...] = 
             client.close()
 
 
+SD_REPO = "leejet/stable-diffusion.cpp"
+
+
+def latest_sd_release(client: httpx.Client | None = None) -> dict[str, Any]:
+    """Neueste stable-diffusion.cpp-Version mit Programmpaketen (Tags "master-123-abc1234").
+    Reihenfolge: GitHub-API -> Webseite (ohne API-Limit)."""
+    own = client is None
+    client = client or httpx.Client(timeout=30, follow_redirects=True, headers=UA)
+    errors: list[str] = []
+    kinds = SD_KINDS
+
+    def ok(rel: dict[str, Any]) -> bool:
+        return all(any(re.search(_asset_pattern(k), a["name"]) for a in rel.get("assets", [])) for k in kinds)
+    try:
+        try:
+            r = client.get(f"https://api.github.com/repos/{SD_REPO}/releases", params={"per_page": 20},
+                           headers=API_HEADERS)
+            r.raise_for_status()
+            for d in r.json():
+                rel = _api_rel(d)
+                if not d.get("draft") and ok(rel):
+                    return rel
+            errors.append("API: kein Release mit passenden Paketen")
+        except (httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
+            errors.append(f"API: {_short(exc)}")
+        try:
+            r = client.get(f"https://github.com/{SD_REPO}/releases")
+            r.raise_for_status()
+            tags = list(dict.fromkeys(re.findall(rf"/{re.escape(SD_REPO)}/releases/tag/([\w.\-]+)", r.text)))
+            for tag in tags[:6]:
+                rr = client.get(f"https://github.com/{SD_REPO}/releases/expanded_assets/{tag}")
+                rr.raise_for_status()
+                names = list(dict.fromkeys(re.findall(
+                    rf'href="(/{re.escape(SD_REPO)}/releases/download/[^"]+)"', rr.text)))
+                rel = {"tag": tag, "body": "", "prerelease": False,
+                       "assets": [{"name": n.rsplit("/", 1)[-1], "url": "https://github.com" + n, "size": 0}
+                                  for n in names]}
+                if ok(rel):
+                    return rel
+            errors.append("Webseite: kein Release mit passenden Paketen")
+        except httpx.HTTPError as exc:
+            errors.append(f"Webseite: {_short(exc)}")
+        log.error("stable-diffusion.cpp-Release nicht gefunden: %s", " | ".join(errors))
+        raise EngineError("Keine stable-diffusion.cpp-Version mit passenden Paketen gefunden. Internet/GitHub "
+                          "erreichbar? (" + "; ".join(errors)[:400] + ")")
+    finally:
+        if own:
+            client.close()
+
+
 def find_asset(release: dict[str, Any], kind: str) -> dict[str, Any]:
     pat = re.compile(_asset_pattern(kind))
     matches = [a for a in release["assets"] if pat.search(a["name"]) and not a["name"].startswith("cudart")]
@@ -265,7 +334,7 @@ def _extract(archive: Path, target: Path) -> None:
             t.extractall(target, filter="data")
     if not IS_WINDOWS:
         for f in target.rglob("*"):
-            if f.is_file() and (f.name.startswith("llama-") or f.suffix == ".so" or ".so." in f.name):
+            if f.is_file() and (f.name.startswith(("llama-", "sd-", "sd_")) or f.suffix == ".so" or ".so." in f.name):
                 f.chmod(0o755)
 
 
@@ -299,11 +368,12 @@ def _copy_vc_runtime(exe_dir: Path) -> None:
 def install(kind: str, release: dict[str, Any] | None = None, progress: ProgressCB | None = None) -> dict[str, Any]:
     """Engine herunterladen und atomar ersetzen. Wirft EngineError mit deutscher Meldung."""
     try:
-        release = release or latest_release()
+        release = release or (latest_sd_release() if kind in SD_KINDS else latest_release())
     except httpx.HTTPError as exc:
         raise EngineError(f"GitHub nicht erreichbar: {exc}") from exc
     asset = find_asset(release, kind)
     final = engine_dir(kind)
+    exe_name = server_exe_name(kind)
     tmp_root = ENGINES_DIR / "_tmp"
     tmp_root.mkdir(parents=True, exist_ok=True)
     archive = tmp_root / asset["name"]
@@ -318,9 +388,9 @@ def install(kind: str, release: dict[str, Any] | None = None, progress: Progress
         _extract(archive, staging)
     except (zipfile.BadZipFile, tarfile.TarError, OSError) as exc:
         raise EngineError(f"Entpacken von {asset['name']} fehlgeschlagen: {exc}") from exc
-    exes = sorted(staging.rglob(server_exe_name()), key=lambda p: len(p.parts))
+    exes = sorted(staging.rglob(exe_name), key=lambda p: len(p.parts))
     if not exes:
-        raise EngineError(f"{server_exe_name()} nicht im Paket {asset['name']} gefunden.")
+        raise EngineError(f"{exe_name} nicht im Paket {asset['name']} gefunden.")
     exe = exes[0]
     _copy_vc_runtime(exe.parent)
     info = {"tag": release["tag"], "asset": asset["name"], "exe": str(exe.relative_to(staging)).replace("\\", "/"),

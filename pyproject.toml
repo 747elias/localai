@@ -14,6 +14,7 @@ dependencies = [
     "msvc-runtime; sys_platform == 'win32'",
     "pynput>=1.7; sys_platform == 'win32'",
     "sounddevice>=0.4; sys_platform == 'win32'",
+    "pypdf>=5",
 ]
 
 [tool.uv]
