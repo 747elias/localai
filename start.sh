@@ -151,10 +151,11 @@ echo "  [4/4] Starte LocalAI ..."
 "$PY" -m app $OPENBROWSER
 EXITCODE=$?
 if [ "$EXITCODE" = 42 ]; then
-    # Update wurde installiert (start.sh evtl. ersetzt) -> neue Version starten, ohne neues Browserfenster
+    # Update installiert (start.sh evtl. ersetzt) oder Einstellung geaendert, die einen
+    # Neustart braucht (z. B. Zugriff aus dem Heimnetz) -> neu starten, ohne neues Browserfenster
     echo
-    echo "  Update installiert - LocalAI startet neu ..."
-    echo "Update installiert - Neustart" >>"$LOG"
+    echo "  LocalAI startet neu ..."
+    echo "Neustart (Update oder geaenderte Einstellung)" >>"$LOG"
     exec bash "$ROOT/start.sh" restart
 fi
 if [ "$EXITCODE" = 0 ]; then

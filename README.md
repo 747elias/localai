@@ -2,7 +2,8 @@
 
 LocalAI lädt KI-Sprachmodelle von Hugging Face herunter und lässt sie **komplett lokal** auf deinem
 Laptop laufen – auf **CPU**, **GPU (Intel Arc 140V)** oder **NPU (Intel AI Boost)**.
-Bedienung über eine Weboberfläche unter <http://127.0.0.1:8765>. Nichts verlässt deinen Rechner
+Bedienung über eine Weboberfläche unter <http://127.0.0.1:8765> – auf Wunsch auch vom Handy aus
+(nur freigegebene Geräte im Heimnetz). Nichts verlässt deinen Rechner
 (ausser den Downloads von Hugging Face/GitHub).
 
 ## Installation
@@ -249,6 +250,46 @@ Mit **📎** (oder per Drag & Drop bzw. Einfügen mit Strg+V) lassen sich Dateie
 * Bei **Bild- und Videomodellen** ist ein angehängtes Bild die Vorlage (Bild → Bild bzw. Bild → Video).
 * Was das gewählte Modell nicht kann, lässt sich nicht anhängen (📎 zeigt dann nur passende Dateien).
 
+## Zugriff vom Handy oder Tablet (Heimnetz)
+
+LocalAI läuft auf dem Laptop – andere Geräte im **gleichen WLAN** können die Oberfläche aber im
+Browser öffnen und mit den Modellen des Laptops chatten. Das ist **standardmässig aus**, und nur
+Geräte, die du ausdrücklich freigibst (über ihre **MAC-Adresse**), kommen hinein.
+
+So geht's:
+
+1. Am Laptop: *Einstellungen & System* → **Zugriff von anderen Geräten** → Häkchen bei
+   „Zugriff im Heimnetz erlauben“ → **Jetzt neu starten** (dauert ein paar Sekunden).
+2. Danach steht dort die Adresse (z. B. `http://192.168.1.23:8765`) und ein **QR-Code**.
+   Mit der Handy-Kamera den QR-Code scannen oder die Adresse im Handy-Browser eintippen.
+3. Das Handy sieht zuerst „Dieses Gerät ist nicht freigegeben“. Am Laptop erscheint es
+   gleichzeitig unter **Anfragen** (z. B. „iPhone“ mit seiner MAC-Adresse) →
+   **Freigeben** klicken. Am Handy auf „Erneut versuchen“ tippen – fertig.
+4. Freigegebene Geräte kannst du dort umbenennen oder mit **Entfernen** wieder sperren. Eine MAC-Adresse
+   kannst du auch von Hand eintragen (*Gerät manuell hinzufügen*).
+
+Gut zu wissen:
+
+* **Freigaben ändern geht nur am Laptop selbst** – ein freigegebenes Handy kann keine weiteren
+  Geräte freischalten.
+* **Private WLAN-Adresse am Handy**: iPhone und Android verwenden pro WLAN eine eigene, „private“
+  MAC-Adresse. Die bleibt im gleichen WLAN normalerweise gleich – die Freigabe hält also. Ändert sie
+  sich doch (z. B. „Private WLAN-Adresse: Rotierend“ oder WLAN „vergessen“), einfach neu freigeben.
+  Am iPhone: *Einstellungen → WLAN → (i) beim Netz → Private WLAN-Adresse* auf „Fest“ stellen.
+* **Chats** werden pro Gerät im Browser gespeichert – am Handy siehst du deine Handy-Chats, nicht
+  die vom Laptop. Die geladenen Modelle sind aber dieselben.
+* **Mikrofon**: Das 🎤 im Chat geht am Handy nicht (Browser erlauben das Mikrofon nur über HTTPS).
+  Stattdessen die Diktierfunktion der Handy-Tastatur verwenden.
+* **Sicherheit**: Die Verbindung im Heimnetz ist nicht verschlüsselt (http), und MAC-Adressen lassen
+  sich fälschen. Die Freigabe schützt gut vor neugierigen Mitbewohnern/Gästen im WLAN, ist aber kein
+  Schutz für öffentliche WLANs (Zug, Café, Hotel) – dort den Zugriff ausgeschaltet lassen.
+* Die Oberfläche passt sich an kleine Bildschirme an (Chat-Liste über **☰ Chats**).
+* **Klappt es am Handy nicht (Seite lädt ewig)?** Dann blockiert die Windows-Firewall. Beim ersten
+  Start mit eingeschaltetem Zugriff fragt Windows „Zugriff zulassen?“ – dort **Private Netzwerke**
+  erlauben. Nachträglich: *Windows-Sicherheit → Firewall- & Netzwerkschutz → Zugriff von App durch
+  Firewall zulassen* → **Python** bei „Privat“ anhaken. Das WLAN muss in Windows als **privates
+  Netzwerk** eingestellt sein (*Einstellungen → Netzwerk und Internet → WLAN → Netz → Privat*).
+
 ## Erstes Modell zum Testen
 
 Unter **Modelle finden → Empfohlen für diesen Laptop**:
@@ -371,7 +412,8 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
 ## Technik & getroffene Entscheidungen
 
 * **Backend**: Python 3.12, FastAPI, uvicorn; verwaltet mit `uv` (`pyproject.toml`, `uv.lock`).
-  Alle Pfade relativ zum Ordner der `start.bat` (pathlib); alles bindet nur an `127.0.0.1`.
+  Alle Pfade relativ zum Ordner der `start.bat` (pathlib); alles bindet nur an `127.0.0.1`
+  (ausser der Weboberfläche, wenn der Zugriff aus dem Heimnetz eingeschaltet ist – siehe unten).
 * **Frontend**: reines HTML/CSS/JavaScript ohne Build-Schritt, eigener kleiner Markdown-Renderer.
 * **Ports**: Weboberfläche 8765, Engines ab 8781 (erster freier Port wird automatisch gewählt).
 * **llama.cpp**: llama.cpp veröffentlicht seit 2026 zwei Arten von Releases: Builds (`b12980` …, als
@@ -530,3 +572,15 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   kleinen OpenVINO-Modell (CPU), Fehleranzeige bei defektem Modell, „Alles stoppen“, Engine-Installation
   aus einem Release-Archiv, Diagnose. **Nicht** getestet werden konnten Windows-spezifische Teile
   (`.bat`, Job Object, Vulkan-GPU, NPU).
+* **Zugriff aus dem Heimnetz** (`app/lan.py`): standardmässig aus. Eingeschaltet bindet uvicorn an
+  `0.0.0.0` (wirkt erst nach Neustart; Neustart über Exit-Code 42 wie beim Update). Eine Middleware
+  lässt Anfragen vom Laptop selbst (127.x, ::1, eigene IPs) immer durch; bei allen anderen wird die
+  MAC-Adresse aus der ARP-Tabelle gelesen (Windows: `SendARP` aus `iphlpapi`, Linux: `/proc/net/arp`
+  bzw. `ip neigh`) und mit der Freigabeliste in `data/config.json` (`lan_devices`) verglichen.
+  Unbekannte Geräte bekommen eine Hinweisseite (HTTP 403) und erscheinen am Laptop unter
+  „Anfragen“. Änderungen an `/api/lan` nur vom Laptop aus. Die Engines bleiben immer auf
+  `127.0.0.1`. QR-Code als SVG mit `segno`. Funktioniert nur im gleichen Netzsegment (ARP);
+  MAC-Adressen sind fälschbar – gedacht fürs Heimnetz, nicht für öffentliche WLANs.
+* **Handy-Ansicht**: reines CSS (`@media (max-width: 700px)`): kompakte Kopfzeile, wischbare Tabs,
+  einklappbare Chat-Liste, Eingabefelder mit 16px (kein Auto-Zoom auf dem iPhone), Datei-Tabellen als
+  Karten. Auf Touch-Geräten macht Enter im Chat eine neue Zeile, gesendet wird mit dem Knopf.

@@ -24,14 +24,14 @@
       <span id="ramText">–</span>
     </div>
   </div>
-  <button class="btn danger big" id="stopAllBtn" title="Alle Modelle, Downloads und den Webserver beenden">&#9632; Alles stoppen</button>
+  <button class="btn danger big" id="stopAllBtn" title="Alle Modelle, Downloads und den Webserver beenden">&#9632;<span class="hide-mobile"> Alles stoppen</span></button>
 </header>
 
 <nav class="tabs" id="tabs">
   <a href="#chat" data-tab="chat">Chat</a>
   <a href="#models" data-tab="models">Meine Modelle</a>
-  <a href="#hub" data-tab="hub">Modelle finden <span class="badge hidden" id="dlBadge">0</span></a>
-  <a href="#settings" data-tab="settings">Einstellungen &amp; System</a>
+  <a href="#hub" data-tab="hub"><span class="hide-mobile">Modelle finden</span><span class="mobile-only">Finden</span> <span class="badge hidden" id="dlBadge">0</span></a>
+  <a href="#settings" data-tab="settings">Einstellungen<span class="hide-mobile"> &amp; System</span></a>
 </nav>
 
 <main>
@@ -180,6 +180,7 @@
       </aside>
       <div class="chat-main">
         <div class="chat-toolbar">
+          <button class="btn small mobile-only" id="chatListBtn" type="button" title="Chat-Liste ein-/ausblenden">&#9776; Chats</button>
           <div class="chat-title" id="chatTitle">Chat</div>
           <label class="think-sel model-sel" title="Mit welchem geladenen Modell du in diesem Chat sprichst">🤖 Modell
             <select id="chatModel"><option value="">Kein Modell geladen</option></select></label>
@@ -275,8 +276,8 @@
         <h3>Hugging Face Token</h3>
         <p class="muted small-text">Nur nötig für zugangsbeschränkte Modelle (z. B. Llama). Token unter
           huggingface.co → Settings → Access Tokens erstellen (Typ „Read“). Wird nur lokal in data\config.json gespeichert.</p>
-        <div class="row gap">
-          <input type="password" id="hfToken" placeholder="hf_..." autocomplete="off" class="grow">
+        <div class="row gap wrap">
+          <input type="password" id="hfToken" placeholder="hf_..." autocomplete="off" class="grow" style="min-width:180px">
           <button class="btn primary" id="saveTokenBtn">Speichern</button>
           <button class="btn" id="clearTokenBtn">Entfernen</button>
         </div>
@@ -299,6 +300,10 @@
         <div class="row gap"><input type="number" id="ramReserve" min="0" max="16384" step="100" style="width:110px"> MB
           <button class="btn" id="saveReserveBtn">Speichern</button></div>
       </div>
+    </div>
+    <div class="panel" id="lanPanel">
+      <h3>&#128241; Zugriff von anderen Geräten (Handy, Tablet)</h3>
+      <div id="lanBody"><span class="spinner"></span></div>
     </div>
     <div class="panel" id="voicePanel">
       <div class="section-head small">

@@ -84,7 +84,7 @@
     $$("#tabs a").forEach(a => a.classList.toggle("active", a.dataset.tab === tab));
     if (tab === "models") loadModels();
     if (tab === "hub") { if (!S.recommendedLoaded) loadRecommended(); if (!S.searchedOnce) doSearch(); }
-    if (tab === "settings") { loadSystem(); loadSettings(); loadLogs(); loadVoice(); if (S.selfupdate) renderVersion(S.selfupdate); else checkUpdate(false); }
+    if (tab === "settings") { loadSystem(); loadSettings(); loadLan(); loadLogs(); loadVoice(); if (S.selfupdate) renderVersion(S.selfupdate); else checkUpdate(false); }
     if (tab === "chat") { updateThinkHint(); renderChatList(); renderMessages(); setTimeout(() => $("#input").focus(), 50); }
     S.tab = tab;
   }
@@ -394,7 +394,7 @@
         <label>Gerät
           <select class="dev">${devices.map(x => `<option value="${x}" ${x === device ? "selected" : ""} ${avail[x] && avail[x].available ? "" : "disabled"}>${x}${avail[x] && avail[x].available ? "" : " (nicht verfügbar)"}</option>`).join("")}</select>
         </label>
-        <label class="${media ? "hidden" : ""}">Kontextgröße
+        <label class="${media ? "hidden" : ""}">Kontextgrösse
           <select class="ctx">${ctxOpts.map(c => `<option value="${c}" ${c === ctx ? "selected" : ""}>${fmtNum(c)}</option>`).join("")}</select>
         </label>
         <div class="extra"></div>
@@ -425,7 +425,7 @@
         let ngl = prefs.ngl == null ? (ssdOn() ? 0 : layers) : Math.min(prefs.ngl, layers);
         html += `<div class="ngl-box">GPU-Layers: <b class="nglv">${ngl >= layers ? "alle" : ngl}</b> / ${layers}
           <input type="range" class="ngl" min="0" max="${layers}" value="${ngl}">
-          <div class="hint">Die iGPU kann nur einen Teil des RAMs nutzen (meist ca. die Hälfte). Ist das Modell zu groß, weniger Layers wählen – der Rest läuft auf der CPU.</div></div>`;
+          <div class="hint">Die iGPU kann nur einen Teil des RAMs nutzen (meist ca. die Hälfte). Ist das Modell zu gross, weniger Layers wählen – der Rest läuft auf der CPU.</div></div>`;
       }
       if (m.sd_supported === false) {
         html += `<div class="ngl-box reason">⚠ ${esc(m.sd_unsupported_text || "Dieses Modell wird nicht unterstützt.")}</div>`;
@@ -826,7 +826,7 @@
           <select id="mmSelect" style="margin-top:6px">${d.mmproj.map((x, i) => `<option value="${i}">${esc(x.label)} (${fmtBytes(x.size)})</option>`).join("")}</select>
           <div class="small-text muted">Wird nur für Bilder im Chat gebraucht.</div></div>`;
       }
-      html += `<table class="files"><thead><tr><th>Quantisierung</th><th>Datei</th><th>Größe</th><th>RAM</th><th></th></tr></thead><tbody>`;
+      html += `<table class="files"><thead><tr><th>Quantisierung</th><th>Datei</th><th>Grösse</th><th>RAM</th><th></th></tr></thead><tbody>`;
       // Vorauswahl: Datei aus dem Link > gewuenschte Quantisierung > groesste Version, die gut in den RAM passt
       let sugIdx = -1, sugLabel = "empfohlen";
       if (fileHint) { sugIdx = d.entries.findIndex(e => e.files.includes(fileHint) || e.id === fileHint); sugLabel = "aus deinem Link"; }
@@ -849,11 +849,11 @@
           <td>${e.aux ? "" : `<button class="btn small primary" data-e="${i}">Herunterladen</button>`}</td></tr>`;
       });
       html += "</tbody></table>";
-      html += md ? `<p class="muted small-text">Tipp: Q4_0/Q4_K oder Q8_0 sind ein guter Kompromiss aus Qualität und Größe. Der RAM-Bedarf enthält Textencoder und VAE.</p>`
-        : `<p class="muted small-text">Tipp: Q4_K_M ist ein guter Kompromiss aus Qualität und Größe. Für die GPU (Arc 140V) passen Modelle bis ca. 12–14 GB am besten.</p>`;
+      html += md ? `<p class="muted small-text">Tipp: Q4_0/Q4_K oder Q8_0 sind ein guter Kompromiss aus Qualität und Grösse. Der RAM-Bedarf enthält Textencoder und VAE.</p>`
+        : `<p class="muted small-text">Tipp: Q4_K_M ist ein guter Kompromiss aus Qualität und Grösse. Für die GPU (Arc 140V) passen Modelle bis ca. 12–14 GB am besten.</p>`;
     } else {
       const e = d.entries[0];
-      html += `<table class="files"><thead><tr><th>Modell</th><th>Quantisierung</th><th>Größe</th><th>RAM</th><th>NPU</th><th></th></tr></thead><tbody>
+      html += `<table class="files"><thead><tr><th>Modell</th><th>Quantisierung</th><th>Grösse</th><th>RAM</th><th>NPU</th><th></th></tr></thead><tbody>
         <tr><td><b>${esc(e.name)}</b><div class="small-text muted">${e.parts} Dateien (ganzes Repository)</div></td><td>${esc(e.quant)}</td><td>${fmtBytes(e.size)}</td>
         <td><span class="light ${e.ram_light.level}">${esc(e.ram_light.text)}</span></td>
         <td><span class="tag ${e.npu === "good" ? "good" : e.npu === "bad" ? "bad" : "warn"}">${esc(e.npu_text)}</span></td>
@@ -937,6 +937,7 @@
 
   // ------------------------------------------------------------------ Chat
   function saveChats() { LS.set("chats", S.chats); LS.set("activeChat", S.activeChat); }
+  const TOUCH = window.matchMedia("(pointer: coarse)").matches && !window.matchMedia("(pointer: fine)").matches;
   function currentChat() { return S.chats.find(c => c.id === S.activeChat) || null; }
   function newChat() {
     const c = { id: "c" + Date.now().toString(36), title: "Neuer Chat", created: Date.now(), messages: [] };
@@ -944,7 +945,10 @@
     $("#input").focus();
     return c;
   }
-  $("#newChatBtn").addEventListener("click", newChat);
+  $("#newChatBtn").addEventListener("click", () => { newChat(); closeChatList(); });
+  // Handy: Chat-Liste ist eingeklappt und wird über "☰ Chats" geöffnet
+  function closeChatList() { $(".chat-layout").classList.remove("list-open"); }
+  $("#chatListBtn").addEventListener("click", () => $(".chat-layout").classList.toggle("list-open"));
 
   function renderChatList() {
     const box = $("#chatList");
@@ -971,7 +975,7 @@
         saveChats(); renderChatList(); renderMessages();
         return;
       }
-      S.activeChat = id; saveChats(); renderChatList(); renderMessages();
+      S.activeChat = id; saveChats(); renderChatList(); renderMessages(); closeChatList();
     }));
   }
 
@@ -1157,7 +1161,7 @@
     $("#imgOptsTitle").textContent = vid ? "🎬 Video erzeugen" : "🎨 Bild erzeugen";
     $("#input").placeholder = vid ? "Video beschreiben, z. B. „a cat walking through a rainy alley“ …"
       : img ? "Bild beschreiben, z. B. „lighthouse at sunset, oil painting“ …"
-      : "Nachricht eingeben ... (Enter = senden, Shift+Enter = neue Zeile)";
+      : TOUCH ? "Nachricht eingeben …" : "Nachricht eingeben ... (Enter = senden, Shift+Enter = neue Zeile)";
     if (img) renderImgOpts(e);
     updateThinkHint();
   }
@@ -1233,7 +1237,8 @@
   // Eingabe
   const input = $("#input");
   input.addEventListener("input", () => { input.style.height = "auto"; input.style.height = Math.min(220, input.scrollHeight) + "px"; });
-  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); } });
+  // Auf dem Handy macht Enter eine neue Zeile, gesendet wird mit dem Knopf
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !TOUCH) { e.preventDefault(); $("#composer").requestSubmit(); } });
   $("#composer").addEventListener("submit", (e) => { e.preventDefault(); send(); });
   $("#stopGenBtn").addEventListener("click", stopGeneration);
 
@@ -1607,7 +1612,11 @@
     b.innerHTML = MIC.busy ? '<span class="spinner"></span>' : MIC.rec ? "&#9632;" : "&#127908;";
   }
   async function micStart() {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast("Dieser Browser erlaubt hier keinen Mikrofon-Zugriff.", "error"); return; }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      toast(window.isSecureContext ? "Dieser Browser erlaubt hier keinen Mikrofon-Zugriff."
+        : "Das Mikrofon im Browser geht nur direkt am Laptop (über das Heimnetz sperren Browser es ohne HTTPS). Tipp: die Diktierfunktion der Handy-Tastatur verwenden.", "error");
+      return;
+    }
     try {
       MIC.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
     } catch (e) { toast("Kein Zugriff aufs Mikrofon: " + e.message + " (Browser-Berechtigung prüfen)", "error"); return; }
@@ -1727,6 +1736,129 @@
     try { await api("/api/settings", { body: { ram_reserve_mb: v } }); toast(`RAM-Reserve: ${v} MB`, "ok"); loadSettings(); } catch (e) { toast(e.message, "error"); }
   });
   $("#clearTokenBtn").addEventListener("click", async () => { await api("/api/settings", { body: { hf_token: "" } }); toast("Token entfernt.", "ok"); loadSettings(); });
+
+  // ---- Zugriff von anderen Geräten (Heimnetz, nur freigegebene MAC-Adressen)
+  function ago(ts) {
+    if (!ts) return "noch nie";
+    const s = Math.max(0, Date.now() / 1000 - ts);
+    if (s < 60) return "gerade eben";
+    if (s < 3600) return `vor ${Math.round(s / 60)} min`;
+    if (s < 86400) return `vor ${Math.round(s / 3600)} h`;
+    return new Date(ts * 1000).toLocaleDateString("de-DE");
+  }
+  const LAN = { sig: "" };
+  async function loadLan() {
+    let d;
+    try { d = await api("/api/lan"); } catch (e) { $("#lanBody").innerHTML = `<div class="note err">${esc(e.message)}</div>`; return; }
+    const sig = JSON.stringify([d.enabled, d.active, d.urls, d.devices.map(x => [x.mac, x.name, x.ip]), d.pending.map(x => [x.mac, x.ip, x.label])]);
+    if (sig === LAN.sig && $("#lanBody").dataset.ok) { updateLanTimes(d); return; }
+    LAN.sig = sig; LAN.d = d;
+    $("#lanBody").dataset.ok = "1";
+    renderLan(d);
+  }
+  function updateLanTimes(d) {
+    d.devices.forEach(x => { const el = $(`.lan-seen[data-mac="${x.mac}"]`); if (el) el.textContent = ago(x.last_seen); });
+  }
+  function renderLan(d) {
+    const box = $("#lanBody");
+    if (!d.local) {
+      box.innerHTML = `<p class="muted small-text">Dieses Gerät ist freigegeben und greift über das Heimnetz auf LocalAI zu.
+        Freigaben können nur direkt am Laptop geändert werden.</p>
+        <p class="muted small-text">Hinweis: Die Chats werden pro Gerät im Browser gespeichert – am Handy siehst du deine eigenen Chats, nicht die vom Laptop.
+        Das Mikrofon im Chat funktioniert am Handy nicht (Browser erlauben es nur über HTTPS) – nimm einfach das Mikrofon der Handy-Tastatur.</p>`;
+      return;
+    }
+    let h = `<p class="muted small-text">Standardmässig ist LocalAI nur auf diesem Laptop erreichbar. Eingeschaltet können Handy oder Tablet
+      im <b>selben WLAN</b> zugreifen – aber nur Geräte, deren <b>MAC-Adresse</b> hier freigegeben ist. Alle anderen sehen nur „nicht freigegeben“.</p>
+      <label class="switch-row"><input type="checkbox" id="lanEnabled" ${d.enabled ? "checked" : ""}> <b>Zugriff im Heimnetz erlauben</b></label>`;
+    if (d.restart_needed) {
+      h += `<div class="note warn">${d.enabled ? "Wird nach einem Neustart von LocalAI aktiv." : "LocalAI ist noch im Heimnetz erreichbar – nach einem Neustart nur noch auf diesem Laptop."}
+        Geladene Modelle werden dabei entladen.
+        <div style="margin-top:8px"><button class="btn primary" id="lanRestartBtn">Jetzt neu starten</button></div></div>`;
+    }
+    if (d.active && d.urls.length) {
+      const u = d.urls[0];
+      h += `<div class="lan-url">
+        <img class="lan-qr" src="/api/lan/qr.svg?url=${encodeURIComponent(u)}" alt="QR-Code">
+        <div><div class="muted small-text">Am Handy im Browser öffnen (oder QR-Code mit der Kamera scannen):</div>
+          <div class="lan-addr">${esc(u)}</div>
+          ${d.urls.length > 1 ? `<div class="muted small-text">Andere Adressen dieses Laptops: ${d.urls.slice(1).map(esc).join(", ")}</div>` : ""}
+          <div class="muted small-text" style="margin-top:6px">Das Handy erscheint danach unten unter <b>Anfragen</b> – dort mit einem Tipp freigeben.</div></div></div>`;
+      if (d.windows) h += `<div class="note small-text">Klappt es am Handy nicht (Seite lädt ewig)? Dann blockiert die Windows-Firewall: Beim ersten Start fragt Windows
+        „Zugriff zulassen?“ – dort <b>Private Netzwerke</b> erlauben. Nachträglich: Windows-Sicherheit → Firewall- &amp; Netzwerkschutz →
+        „Zugriff von App durch Firewall zulassen“ → <b>Python</b> bei „Privat“ anhaken. Das WLAN muss in Windows als <b>privates Netzwerk</b> eingestellt sein.</div>`;
+    }
+    if (d.pending.length) {
+      h += `<h4>Anfragen (nicht freigegebene Geräte)</h4><div class="lan-list">` + d.pending.map((x, i) => `
+        <div class="lan-item pending">
+          <div class="lan-main"><b>${esc(x.label || "Gerät")}</b> <span class="muted small-text">${esc(x.ip)} · ${ago(x.last)}</span>
+            <div class="lan-mac">${x.mac ? esc(x.mac) : "MAC nicht ermittelbar (anderes Netz / VPN?)"}</div></div>
+          ${x.mac ? `<button class="btn primary small lan-allow" data-i="${i}">Freigeben</button>` : ""}
+        </div>`).join("") + `</div>`;
+    }
+    h += `<h4>Freigegebene Geräte</h4>`;
+    h += d.devices.length ? `<div class="lan-list">` + d.devices.map(x => `
+        <div class="lan-item">
+          <div class="lan-main"><input class="lan-name" data-mac="${esc(x.mac)}" value="${esc(x.name)}" placeholder="Name, z. B. Handy" maxlength="60">
+            <div class="lan-mac">${esc(x.mac)} <span class="muted small-text">· zuletzt: <span class="lan-seen" data-mac="${esc(x.mac)}">${ago(x.last_seen)}</span></span></div></div>
+          <button class="btn small danger lan-del" data-mac="${esc(x.mac)}">Entfernen</button>
+        </div>`).join("") + `</div>` : `<p class="muted small-text">Noch keine Geräte freigegeben.</p>`;
+    h += `<details class="lan-manual"><summary>Gerät manuell hinzufügen</summary>
+        <div class="lan-add">
+          <input id="lanAddName" placeholder="Name, z. B. Handy" maxlength="60">
+          <input id="lanAddMac" placeholder="MAC, z. B. 3c:22:fb:12:ab:9e" autocapitalize="off" autocomplete="off" spellcheck="false">
+          <button class="btn primary" id="lanAddBtn">Hinzufügen</button></div>
+      </details>
+      <details class="lan-help"><summary>Tipps zur MAC-Adresse am Handy</summary>
+        <ul class="small-text muted">
+          <li>Am einfachsten: am Handy die Adresse oben öffnen – es erscheint dann unter „Anfragen“.</li>
+          <li>Handys verwenden pro WLAN eine eigene, „private“ MAC-Adresse. Die bleibt normalerweise gleich.
+            <b>iPhone</b>: Einstellungen → WLAN → (i) beim Netzwerk → „Private WLAN-Adresse“ auf <b>Fest</b> (nicht „Rotierend“).
+            <b>Android</b>: WLAN → Netzwerk → Datenschutz → „Zufällige MAC“ ist ok, solange nicht „bei jeder Verbindung neu“ gewählt ist.</li>
+          <li>Ändert sich die Adresse doch einmal, erscheint das Handy wieder unter „Anfragen“ – einfach erneut freigeben.</li>
+          <li>Sicherheit: Eine MAC-Adresse kann man fälschen. Die Freigabe schützt im eigenen Heimnetz, nicht in fremden oder öffentlichen WLANs –
+            dort den Zugriff im Heimnetz besser ausschalten.</li>
+          <li>Am Handy: Chats werden pro Gerät gespeichert. Das Mikrofon im Chat geht dort nicht (nur über HTTPS) – die Diktierfunktion der Handy-Tastatur funktioniert.</li>
+        </ul></details>`;
+    const openDet = $$("details[open]", box).map(x => x.className);
+    box.innerHTML = h;
+    openDet.forEach(c => { const el = $("details." + c.split(" ")[0], box); if (el) el.open = true; });
+    $("#lanEnabled").addEventListener("change", async (ev) => {
+      try { renderLan(await api("/api/lan/settings", { body: { enabled: ev.target.checked } })); LAN.sig = ""; } catch (e) { toast(e.message, "error"); }
+    });
+    const rb = $("#lanRestartBtn");
+    if (rb) rb.addEventListener("click", lanRestart);
+    $$(".lan-allow", box).forEach(b => b.addEventListener("click", async () => {
+      const x = d.pending[+b.dataset.i];
+      try { renderLan(await api("/api/lan/devices", { body: { mac: x.mac, name: x.label } })); LAN.sig = ""; toast("Gerät freigegeben – am Gerät die Seite neu laden.", "ok"); } catch (e) { toast(e.message, "error"); }
+    }));
+    $$(".lan-del", box).forEach(b => b.addEventListener("click", async () => {
+      if (!confirmBox("Dieses Gerät nicht mehr zulassen?")) return;
+      try { renderLan(await api("/api/lan/devices/remove", { body: { mac: b.dataset.mac } })); LAN.sig = ""; } catch (e) { toast(e.message, "error"); }
+    }));
+    $$(".lan-name", box).forEach(inp => inp.addEventListener("change", async () => {
+      try { await api("/api/lan/devices/rename", { body: { mac: inp.dataset.mac, name: inp.value } }); LAN.sig = ""; toast("Name gespeichert.", "ok"); } catch (e) { toast(e.message, "error"); }
+    }));
+    $("#lanAddBtn").addEventListener("click", async () => {
+      try {
+        renderLan(await api("/api/lan/devices", { body: { mac: $("#lanAddMac").value, name: $("#lanAddName").value } })); LAN.sig = "";
+        toast("Gerät hinzugefügt.", "ok");
+      } catch (e) { toast(e.message, "error"); }
+    });
+  }
+  async function lanRestart() {
+    if (!confirmBox("LocalAI jetzt neu starten? Geladene Modelle werden entladen.")) return;
+    let oldPid = null;
+    try { oldPid = (await api("/api/health")).pid; } catch { /* */ }
+    try { await api("/api/lan/restart", { body: {} }); } catch (e) { toast(e.message, "error"); return; }
+    $("#lanBody").innerHTML = '<span class="spinner"></span> LocalAI startet neu …';
+    for (let i = 0; i < 120; i++) {
+      await new Promise(r => setTimeout(r, 1000));
+      try { const h = await (await fetch("/api/health", { cache: "no-store" })).json(); if (h.pid !== oldPid) { location.reload(); return; } } catch { /* noch nicht bereit */ }
+    }
+    $("#lanBody").innerHTML = `<div class="note warn">LocalAI ist noch nicht wieder erreichbar. Bitte ${START()} erneut starten.</div>`;
+  }
+  setInterval(() => { if (S.tab === "settings" && !S.stopped && !document.hidden && !(document.activeElement && document.activeElement.closest && document.activeElement.closest("#lanBody"))) loadLan(); }, 3000);
 
   $("#selftestBtn").addEventListener("click", async () => {
     const box = $("#selftestResults");

@@ -18,10 +18,10 @@ from typing import Any
 
 import httpx
 from fastapi import Body, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import APP_VERSION, config, devices, engines, hf, models, monitor, proc, runner, selftest, selfupdate, stats, voice
+from . import APP_VERSION, config, devices, engines, hf, lan, models, monitor, proc, runner, selftest, selfupdate, stats, voice
 from .paths import (DATA_DIR, IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, OV_DIR, ROOT, STATIC_DIR, ensure_dirs,
                     find_uv)
 
@@ -103,6 +103,23 @@ async def no_cache(request: Request, call_next):  # noqa: ANN001, ANN201
     if not request.url.path.startswith("/api/"):
         resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+@app.middleware("http")
+async def lan_guard(request: Request, call_next):  # noqa: ANN001, ANN201
+    """Andere Geräte im Heimnetz nur mit freigegebener MAC-Adresse (dieser Rechner selbst immer)."""
+    ip = request.client.host if request.client else ""
+    if lan.is_local(ip):
+        return await call_next(request)
+    ok, mac = await asyncio.to_thread(lan.check, ip, request.headers.get("user-agent", ""))
+    path = request.url.path
+    if not ok:
+        if path.startswith("/api/"):
+            return JSONResponse({"detail": "Dieses Gerät ist nicht freigegeben."}, status_code=403)
+        return HTMLResponse(lan.blocked_page(mac, ip), status_code=403, headers={"Cache-Control": "no-store"})
+    if path.startswith("/api/lan") and request.method != "GET":
+        return JSONResponse({"detail": "Freigaben können nur am Laptop selbst geändert werden."}, status_code=403)
+    return await call_next(request)
 
 
 @app.exception_handler(hf.HFError)
@@ -1005,6 +1022,69 @@ def voice_delete_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- Einstellungen
+# --------------------------------------------------------------------------- Zugriff im Heimnetz
+def _is_local_req(request: Request) -> bool:
+    return lan.is_local(request.client.host if request.client else "")
+
+
+@app.get("/api/lan")
+def lan_status(request: Request) -> dict[str, Any]:
+    return lan.status(_is_local_req(request))
+
+
+@app.post("/api/lan/settings")
+def lan_settings(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    if "enabled" in payload:
+        config.save({"lan_enabled": bool(payload["enabled"])})
+    return lan.status(_is_local_req(request))
+
+
+@app.post("/api/lan/devices")
+def lan_add(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        lan.add_device(str(payload.get("mac") or ""), str(payload.get("name") or ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return lan.status(_is_local_req(request))
+
+
+@app.post("/api/lan/devices/remove")
+def lan_remove(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    lan.remove_device(str(payload.get("mac") or ""))
+    return lan.status(_is_local_req(request))
+
+
+@app.post("/api/lan/devices/rename")
+def lan_rename(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    lan.rename_device(str(payload.get("mac") or ""), str(payload.get("name") or ""))
+    return lan.status(_is_local_req(request))
+
+
+@app.post("/api/lan/restart")
+def lan_restart() -> dict[str, Any]:
+    """Webserver neu starten, damit die Einstellung (nur dieser Rechner / Heimnetz) wirkt."""
+    if STATE["shutting_down"]:
+        raise HTTPException(409, "LocalAI wird gerade beendet.")
+    STATE["shutting_down"] = True
+    selfupdate.EXIT["code"] = selfupdate.RESTART_CODE
+    log.info("Neustart für Heimnetz-Einstellung (%s).", "an" if lan.enabled() else "aus")
+    _exit_soon(selfupdate.RESTART_CODE)
+    return {"ok": True}
+
+
+@app.get("/api/lan/qr.svg")
+def lan_qr(url: str) -> Response:
+    if not re.fullmatch(r"http://[0-9.]{7,15}:\d{2,5}", url):
+        raise HTTPException(400, "Ungültige Adresse.")
+    import io
+
+    import segno
+
+    buf = io.BytesIO()
+    segno.make(url, error="m").save(buf, kind="svg", scale=6, border=2, dark="#000000", light="#ffffff")
+    return Response(buf.getvalue(), media_type="image/svg+xml")
+
+
 @app.get("/api/settings")
 def get_settings() -> dict[str, Any]:
     cfg = config.load()

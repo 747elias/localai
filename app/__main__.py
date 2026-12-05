@@ -22,6 +22,18 @@ from .paths import DATA_DIR, LOGS_DIR, WEB_HOST, WEB_PORT, ensure_dirs
 URL = f"http://{WEB_HOST}:{WEB_PORT}"
 
 
+def _bind_host() -> str:
+    """127.0.0.1 (nur dieser Rechner) oder 0.0.0.0, wenn der Zugriff im Heimnetz eingeschaltet ist."""
+    try:
+        from . import lan
+        return lan.bind_host()
+    except Exception:  # noqa: BLE001
+        return WEB_HOST
+
+
+BIND_HOST = _bind_host()
+
+
 def setup_logging() -> None:
     ensure_dirs()
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
@@ -53,7 +65,7 @@ def port_busy() -> bool:
         if os.name != "nt":  # wie uvicorn: TIME_WAIT-Reste nicht als "belegt" werten
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            s.bind((WEB_HOST, WEB_PORT))
+            s.bind((BIND_HOST, WEB_PORT))
             return False
         except OSError:
             return True
@@ -127,7 +139,11 @@ def main() -> int:
     import uvicorn
 
     proc.setup_job_object()
-    cfg = uvicorn.Config(app, host=WEB_HOST, port=WEB_PORT, log_config=None, log_level="info", access_log=False,
+    from . import lan
+    lan.RUNTIME["bound"] = BIND_HOST
+    if BIND_HOST != WEB_HOST:
+        log.info("Zugriff im Heimnetz eingeschaltet (nur freigegebene Geräte): %s", ", ".join(lan.lan_urls()) or "-")
+    cfg = uvicorn.Config(app, host=BIND_HOST, port=WEB_PORT, log_config=None, log_level="info", access_log=False,
                          timeout_graceful_shutdown=5)
     server = uvicorn.Server(cfg)
     SERVER_HOLDER["server"] = server
@@ -149,6 +165,8 @@ def main() -> int:
             pass
     print()
     print("  LocalAI laeuft:  " + URL)
+    if BIND_HOST != "127.0.0.1" and lan.lan_urls():
+        print("  Im Heimnetz (nur freigegebene Geraete):  " + "  ".join(lan.lan_urls()))
     if os.name == "nt":
         print("  LocalAI laeuft im Hintergrund. Beenden: Button 'Alles stoppen' (oder stop.bat).")
     else:

@@ -395,3 +395,127 @@ table.files td:nth-child(3), table.files td:nth-child(4) { white-space: nowrap; 
 .think-sel { display: flex; flex-direction: row; align-items: center; white-space: nowrap; margin: 0; gap: 6px; font-size: 13px; color: var(--muted); }
 .model-sel select { max-width: 280px; }
 .think-sel select { padding: 3px 6px; font-size: 13px; width: auto; margin-top: 0; display: inline-block; }
+
+/* ---- Zugriff von anderen Geräten */
+#lanPanel h4 { margin: 16px 0 8px; font-size: 14px; }
+.switch-row { display: flex; align-items: center; gap: 10px; padding: 8px 0; cursor: pointer; }
+.switch-row input { width: 20px; height: 20px; }
+.lan-url { display: flex; gap: 16px; align-items: center; background: var(--panel2); border: 1px solid var(--border);
+  border-radius: 10px; padding: 12px; margin: 10px 0; flex-wrap: wrap; }
+.lan-qr { width: 140px; height: 140px; border-radius: 8px; background: #fff; flex: 0 0 auto; }
+.lan-addr { font-family: ui-monospace, Consolas, monospace; font-size: 18px; font-weight: 600; margin: 4px 0; word-break: break-all;
+  user-select: all; }
+.lan-list { display: flex; flex-direction: column; gap: 8px; }
+.lan-item { display: flex; align-items: center; gap: 10px; background: var(--panel2); border: 1px solid var(--border);
+  border-radius: 10px; padding: 10px 12px; }
+.lan-item.pending { border-left: 3px solid var(--yellow); }
+.lan-main { flex: 1 1 auto; min-width: 0; }
+.lan-name { width: 100%; max-width: 320px; }
+.lan-mac { font-family: ui-monospace, Consolas, monospace; font-size: 13px; margin-top: 3px; word-break: break-all; }
+.lan-add { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.lan-add input { flex: 1 1 180px; }
+#lanPanel details { margin-top: 12px; }
+#lanPanel summary { cursor: pointer; color: var(--accent2); padding: 4px 0; }
+#lanPanel ul { padding-left: 18px; line-height: 1.5; }
+@media (max-width: 600px) {
+  .lan-item { flex-wrap: wrap; }
+  .lan-item .btn { width: 100%; }
+  .lan-url { flex-direction: column; text-align: center; }
+  .lan-addr { font-size: 16px; }
+}
+
+/* ---------- Handy / schmale Bildschirme ---------- */
+.mobile-only { display: none !important; }
+@media (max-width: 700px) {
+  .mobile-only { display: inline-flex !important; }
+  .hide-mobile { display: none !important; }
+  html, body { overflow-x: hidden; }
+  /* Eingabefelder mind. 16px, sonst zoomt iPhone beim Antippen hinein */
+  input, select, textarea, .think-sel select, .img-opts select, .img-opts input { font-size: 16px; }
+
+  .topbar { flex-wrap: wrap; gap: 8px 10px; padding: 8px 10px; }
+  .brand { font-size: 15px; }
+  .meters { gap: 10px; }
+  .meter#mGpu, .meter#mNpu { display: none; }
+  .ram { font-size: 12px; }
+  #stopAllBtn { padding: 6px 12px; }
+  .status-pill { order: 5; flex: 1 1 100%; max-width: none; padding: 4px 12px; font-size: 13px; }
+
+  .tabs { padding: 0 4px; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tabs a { padding: 10px 11px; white-space: nowrap; flex: none; }
+
+  main { padding: 10px; }
+  .panel { padding: 12px; }
+  .section-head { flex-wrap: wrap; gap: 8px; }
+  .section-head .row { flex-wrap: wrap; }
+  .grid2 { grid-template-columns: minmax(0, 1fr); }
+  .kv { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .kv .k { margin-top: 6px; font-size: 12px; }
+  .kv .v { word-break: break-all; }
+
+  /* Meine Modelle */
+  .toolbar > label { flex: 1 1 140px; }
+  .toolbar > input[type=search] { flex-basis: 100%; }
+  .controls, .controls.media { grid-template-columns: minmax(0, 1fr); }
+  .controls .btns { flex-wrap: wrap; }
+  .controls .btns .btn { flex: 1 1 auto; }
+  .card { padding: 12px; }
+
+  /* Modelle finden */
+  .subtabs { overflow-x: auto; }
+  .subtab { flex: none; padding: 8px 12px; }
+  .rec-grid { grid-template-columns: minmax(0, 1fr); }
+  .search-row { flex-wrap: wrap; }
+  .search-row input { flex-basis: 100%; }
+  .result .meta, .result .light { white-space: normal; }
+  .light::before { flex: none; }
+  .overlay { padding: 6px; }
+  .overlay-box { padding: 24px 18px; }
+  .modal-box { max-height: 96dvh; }
+  .modal-head, .modal-body { padding: 10px 12px; }
+  /* Datei-Tabelle als Karten untereinander */
+  table.files thead { display: none; }
+  table.files, table.files tbody { display: block; }
+  table.files tr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 10px 6px; border-bottom: 1px solid var(--border); }
+  table.files td { display: block; border: 0; padding: 0; }
+  table.files td:first-child, table.files td.small-text { flex-basis: 100%; word-break: break-all; }
+  table.files td:last-child { margin-left: auto; }
+  table.files tr.suggested { background: #232046; border-radius: 8px; }
+  table.files tr.suggested td { background: none; }
+  table.files td:last-child .btn { padding: 8px 14px; font-size: 14px; }
+  .dl-head { flex-wrap: wrap; }
+
+  /* Chat: Liste eingeklappt, über "☰ Chats" aufklappbar */
+  .chat-layout { grid-template-columns: minmax(0, 1fr); height: calc(100dvh - 160px); min-height: 360px; gap: 8px; }
+  .chat-side { display: none; max-height: none; }
+  .chat-layout.list-open { grid-template-rows: auto minmax(0, 1fr); }
+  .chat-layout.list-open .chat-side { display: flex; max-height: 45dvh; }
+  .chat-toolbar { padding: 8px 10px; gap: 6px 10px; }
+  .chat-title { flex: 1 1 0; }
+  .chat-toolbar .model-sel { order: 5; flex: 1 1 100%; }
+  .chat-toolbar .model-sel { min-width: 0; }
+  .chat-toolbar .model-sel select { max-width: none; flex: 1 1 0; width: 0; min-width: 0; }
+  .chat-toolbar #thinkSel { order: 6; }
+  .chat-toolbar #thinkHint { display: none; }
+  .chat-item { padding: 10px 8px; }
+  .chat-item button { padding: 6px 8px; font-size: 15px; }
+  .messages { padding: 10px; gap: 10px; }
+  .msg.user { max-width: 92%; }
+  .msg.user img, .msg.user .msg-imgs img { max-width: 100%; }
+  .msg.assistant .body { padding: 8px 10px; }
+  .composer { padding: 8px; }
+  .composer-row { gap: 6px; }
+  .composer-row .btn { padding: 8px 10px; }
+  .img-opts label { white-space: normal; }
+  .img-opts label.grow { min-width: 0; flex-basis: 100%; }
+  .gen-img { max-height: none; }
+
+  /* Einstellungen */
+  .voice-grid { grid-template-columns: minmax(0, 1fr); }
+  .voice-grid .grow { grid-column: auto; }
+  .voice-models .vm { flex-wrap: wrap; }
+  .log { height: 300px; }
+
+  .toasts { left: 10px; right: 10px; top: auto; bottom: 12px; max-width: none; }
+}
