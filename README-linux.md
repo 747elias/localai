@@ -44,7 +44,16 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
 * **Terminal offen lassen** – solange es offen ist, läuft LocalAI.
 * **Meine Modelle**: Gerät (CPU/GPU/NPU) und Kontextgrösse wählen → *Laden*. Es ist immer nur EIN Modell
   geladen; beim Laden eines anderen wird das alte sauber beendet. Die Ampel zeigt, ob das Modell in den
-  freien Arbeitsspeicher passt.
+  freien Arbeitsspeicher passt. **Standardgerät ist die GPU**, wenn sie verfügbar ist (sonst CPU).
+  * Oben steht, wie viel Platz **alle Modelle auf der SSD** belegen (und wie viel auf dem Laufwerk frei ist);
+    jede Karte zeigt ihre eigene Belegung (💾) und die **Parameterzahl** (z. B. `8B`, bei MoE `30B · aktiv 3B`
+    – direkt aus der GGUF-Datei gezählt).
+  * **Suchen, sortieren, filtern**: nach Name, Grösse, Parametern, Ø Tokens/s, zuletzt benutzt oder zuletzt
+    heruntergeladen sortieren; filtern nach Format, Gerät, Parameterbereich, **Mindest-Tokens/s**, MoE/dicht,
+    Bildverständnis, „passt in den RAM“, benutzt/nie benutzt. Die Einstellungen merkt sich der Browser.
+  * **Ø Tokens/s**: Jede Chat-Antwort wird gemessen. Pro Modell und Gerät (CPU, GPU, NPU, SSD-Modus getrennt)
+    zeigt die Karte den Durchschnitt – je mehr du ein Modell benutzt, desto genauer wird der Wert. Zusätzlich:
+    Anzahl Antworten und Ø Zeit bis zum ersten Token. „Messung zurücksetzen“ setzt die Werte auf null.
 * **Link einfügen** (oben unter *Modelle finden*): einen Hugging-Face-Link wie
   `https://huggingface.co/Qwen/Qwen4-35B-A3B` einfügen → *Öffnen*.
   * Link zu einem **GGUF- oder OpenVINO-Repo** → direkt die Dateiauswahl (Quantisierung, optional mmproj).
@@ -56,6 +65,17 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
     (Multi-Token-Prediction) sind gekennzeichnet und nicht einzeln ladbar.
 * **Modelle finden**: Hugging Face durchsuchen (Tabs „GGUF“ und „OpenVINO“), Datei wählen, herunterladen.
   Downloads laufen im Hintergrund weiter, auch wenn der Browser-Tab geschlossen ist.
+  * **Typ** (Knöpfe unter dem Suchfeld): *Chat* (Standard: alles, was im Chat läuft), *Text → Text*,
+    *Bild + Text → Text*, *Text → Bild*, *Bild → Bild*, *Video*, *Sprache → Text*, *Text → Sprache*,
+    *Einbettungen/Suche*, *Alle*. Modelle, die nicht im Chat laufen, sind rot markiert.
+  * **Filter** (Knopf „Filter“): Parameter in Milliarden (min/max oder Schnellwahl „bis 4B“ … „über 40B“),
+    MoE oder dicht, **passt auf diesen Laptop** (gut in den RAM / knapp / RAM oder SSD-Modus mit mind.
+    1 Token/s), Anbieter (bekannte oder ein bestimmter), Lizenz, Mindest-Kontext (GGUF), aktualisiert
+    innerhalb, Mindest-Downloads, ohne Freischaltung, NPU-geeignet (OpenVINO).
+  * **Sortierung**: Downloads, Likes, im Trend, zuletzt aktualisiert, neueste, Parameter auf-/absteigend, Name.
+  * Jeder Treffer zeigt Parameter, MoE, Typ, Kontext, Lizenz und eine **Schätzung von Grösse und RAM-Bedarf**
+    (GGUF: für Q4_K_M) – bei zu grossen Modellen auch das geschätzte Tempo im SSD-Modus.
+    „Weitere Treffer laden“ holt die nächsten Ergebnisse.
   * **Pause / Fortsetzen**: bereits geladene Teile bleiben erhalten. Nur „Abbrechen“ löscht sie.
   * **Internet weg?** Der Download wartet („Wartet auf Verbindung …“) und läuft von selbst weiter,
     sobald die Verbindung wieder da ist – auch nach längerer Zeit oder Standby.
@@ -67,7 +87,8 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
 * **Chat**: Streaming, Markdown, Codeblöcke mit Kopier-Button, Systemprompt/Temperatur/max. Tokens,
   „Antwort stoppen“, Anzeige *Zeit bis zum ersten Token* und *Tokens/Sekunde*. Chats werden im Browser
   gespeichert (localStorage).
-* **Einstellungen & System**: Hardware, „Engines aktualisieren“, HF-Token, Diagnose, Live-Log.
+* **Einstellungen & System**: Hardware, „Engines aktualisieren“, LocalAI-Version, HF-Token, Diagnose, Live-Log.
+* **Update** (Knopf oben rechts, grüner Punkt = neue Version da): siehe „LocalAI aktualisieren“ unten.
 * **Alles stoppen** (roter Button): beendet Modelle, Downloads und den Webserver.
   Zum Neustarten wieder `start.sh` ausführen.
 * **`bash stop.sh`**: Notfall-Stopp, falls die Weboberfläche nicht mehr reagiert.
@@ -77,11 +98,25 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
 
 Unter **Modelle finden → Empfohlen für diesen Laptop**:
 
-1. **Qwen3 4B Instruct 2507 (GGUF)**, Datei **Q4_K_M** (2,5 GB) → in *Meine Modelle* auf **CPU** laden.
-   Danach auch **GPU** ausprobieren.
+1. **Qwen3 4B Instruct 2507 (GGUF)**, Datei **Q4_K_M** (2,5 GB) → in *Meine Modelle* laden (Standard: **GPU**).
+   Zum Vergleich auch **CPU** ausprobieren – die gemessenen Tokens/s stehen danach auf der Karte.
 2. Für die NPU: **Phi-3.5 mini (NPU)** bzw. **Qwen3 8B (NPU)** (OpenVINO, INT4 „cw“) → Gerät **NPU**.
    Der erste NPU-Start kompiliert das Modell und kann einige Minuten dauern; danach liegt das Ergebnis im
    Cache (`cache/openvino/NPU`) und der nächste Start ist deutlich schneller.
+
+## LocalAI aktualisieren (Update-Knopf)
+
+Oben rechts auf **Update** klicken. LocalAI zeigt die installierte und die neueste Version (und was sich
+geändert hat) → **Jetzt aktualisieren**. Ist eine neue Version da, hat der Knopf einen grünen Punkt.
+
+* Die neueste Version kommt von GitHub (`github.com/747elias/localai`, Branch `main`).
+* Ersetzt werden **nur Programmdateien** (`app/`, Start-/Stopp-Skript, README, `pyproject.toml`, `uv.lock`).
+  **Modelle, Engines, Chats, Einstellungen, Downloads und Messwerte bleiben erhalten.**
+* Danach startet LocalAI von selbst neu (das Terminal bleibt offen; neue
+  Python-Pakete installiert `start.sh` dabei automatisch). Die Webseite lädt sich von selbst neu.
+  Ein geladenes Modell muss danach neu geladen werden; laufende Downloads machen von selbst weiter.
+* Falls LocalAI nach einem Update nicht wieder startet: `start.sh` ausführen. Das Update-Protokoll steht
+  unter *Live-Log → LocalAI-Update* bzw. in `logs/selfupdate.log`.
 
 ## Grosse Modelle: SSD-Modus
 
@@ -172,10 +207,12 @@ localai/
   models/openvino/<owner>--<repo>/...    heruntergeladene OpenVINO-Modelle
   engines/llamacpp-cpu/, engines/llamacpp-vulkan/
   cache/                OpenVINO-Kompilate (GPU/NPU) und Hugging-Face-Zwischendateien
-  logs/                 server.log, engine.log, downloads.log, update.log, start.log
+  logs/                 server.log, engine.log, downloads.log, update.log, selfupdate.log, start.log
   data/config.json      Einstellungen (HF-Token)
   data/pids.json        laufende Prozesse (zum Aufräumen nach Abstürzen)
   data/downloads.json   Download-Warteschlange (unterbrochene Downloads laufen weiter)
+  data/stats.json       gemessene Tokens/s pro Modell und Gerät
+  data/installed.json   installierte LocalAI-Version (für den Update-Knopf)
   tools/                uv und Python 3.12
   .venv/                Python-Pakete
 ```
@@ -232,6 +269,22 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   gespeichert); nach Neuladen/Abbruch holt die Seite über `/api/chat/jobs/<id>/stream?from=N` die
   verpassten Teile nach. Fertige Antworten hält der Server 30 Minuten bereit; der Zwischenstand wird
   zusätzlich alle 1,5 s im Browser gespeichert.
+* **Self-Update** (`app/selfupdate.py`): neueste Version über die GitHub-API (`commits/main`, Ersatz:
+  Git-Protokoll `info/refs`), Download als ZIP des Commits, Prüfung, dann Dateien einzeln atomar ersetzen;
+  im Repository entfernte Dateien unter `app/` werden gelöscht. Der Server beendet sich mit **Code 42**;
+  `start.bat`/`start.sh` starten darauf neu (mit `uv sync`, ohne neues Browserfenster). Eine laufende
+  `start.bat` darf nicht überschrieben werden – die neue Version wird als `start.bat.new` abgelegt und in
+  einer einzigen Befehlszeile übernommen, bevor die neue `start.bat` startet. `start.sh` wird atomar ersetzt
+  (bash liest die alte Datei weiter) und per `exec` neu gestartet. Version: `data/installed.json`,
+  nach dem Entpacken des ZIP/tar.gz `app/build.json`.
+* **Parameterzahl**: aus der Tensor-Liste der GGUF-Datei gezählt (bei MoE werden die Experten-Tensoren
+  `*_exps` anteilig gerechnet → aktive Parameter). OpenVINO: aus dem Namen oder grob aus `config.json`.
+  Bei der Suche: Name (z. B. `35B-A3B`) vor `gguf.total` von Hugging Face (das stammt manchmal aus einer
+  mmproj- oder MTP-Datei). Filter nach Parametern laufen für GGUF direkt bei Hugging Face
+  (`num_parameters`), alles andere wird lokal geprüft (bis zu 5 Seiten à 100 Modelle pro Suche).
+* **Tokens/s-Statistik** (`app/stats.py`, `data/stats.json`): pro Modell und Gerät Summe der Tokens und
+  der Rechenzeit → Ø = Tokens / Zeit (lange Antworten zählen stärker). Antworten unter 8 Tokens werden
+  nicht gezählt. Gemessen wird im Server, also auch, wenn der Browser zwischendurch zu ist.
 * **Download-Zustand**: `data/downloads.json` (Warteschlange, pausierte und unterbrochene Downloads);
   fertige 16-MB-Stücke stehen in `<datei>.part.json`, damit nach einer Unterbrechung höchstens die
   gerade laufenden Stücke neu geladen werden. Netzwerkfehler werden unbegrenzt wiederholt,

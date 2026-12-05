@@ -216,7 +216,16 @@ def _copy(src: Path, dst: Path, mode: int | None = None) -> bool:
     tmp.write_bytes(data)
     if mode is not None:
         tmp.chmod(mode)
-    os.replace(tmp, dst)
+    for attempt in range(20):  # Windows: Virenscanner/Editor sperrt Dateien manchmal kurz
+        try:
+            os.replace(tmp, dst)
+            return True
+        except PermissionError:
+            if attempt == 19:
+                tmp.unlink(missing_ok=True)
+                raise UpdateError(f"Datei ist gesperrt und kann nicht ersetzt werden: {dst.name} "
+                                  "(evtl. in einem anderen Programm geöffnet).") from None
+            time.sleep(0.5)
     return True
 
 
