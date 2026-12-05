@@ -148,9 +148,9 @@
       const f = $(".fill", el); f.style.width = (v || 0) + "%"; f.className = "fill" + (v > 90 ? " crit" : v > 70 ? " warn" : "");
       el.title = label + (v == null ? ": " + (note || "nicht messbar") : `: ${Math.round(v)} % ausgelastet`);
     };
-    meter("#mCpu", u.cpu, "", "Prozessor (CPU)");
     meter("#mGpu", u.gpu, u.gpu_note, "Grafik (GPU)");
     meter("#mNpu", u.npu, u.npu_note, "NPU (Intel AI Boost)");
+    $("#mNpu").classList.toggle("hidden", u.npu == null);  // nicht messbar -> gar nicht anzeigen
     renderLoadBox();
   }
 

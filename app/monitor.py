@@ -1,10 +1,11 @@
-"""Live-Auslastung von CPU, GPU und NPU (für die Anzeige oben neben dem RAM).
+"""Live-Auslastung von GPU und NPU (für die Anzeige oben neben dem RAM).
 
-* CPU: psutil (Windows + Linux).
 * Windows, GPU/NPU: Leistungsindikatoren "\\GPU Engine(*)\\Utilization Percentage" (wie im Task-Manager).
-  Jede Instanz gehört zu einem Grafikadapter (LUID) und einer Engine. Auslastung eines Adapters =
-  höchste Engine-Auslastung (Summe aller Prozesse). Adapter mit 3D-Engine = GPU, Adapter nur mit
-  Compute-Engines = NPU (die Intel-NPU meldet sich unter Windows als reiner Rechenadapter).
+  Jede Instanz gehört zu einem Adapter (LUID) und einer Engine. Auslastung eines Adapters =
+  höchste Engine-Auslastung (Summe aller Prozesse). Adapter mit 3D-Engine = GPU.
+  Die NPU (Intel AI Boost) ist ein reiner Rechenadapter ("ComputeOnly"). Sie taucht in den
+  Leistungsindikatoren nur auf, solange ein Programm sie benutzt - darum wird ihre LUID beim Start über
+  D3DKMTEnumAdapters2 (gdi32) ermittelt: Adapter ohne Instanzen = 0 % statt "nicht messbar".
 * Linux, GPU (Intel): Anteil der Zeit, in der die GPU NICHT im Stromsparzustand ist
   (xe: gtidle/idle_residency_ms, i915: rc6_residency_ms).
 * Linux, NPU (intel_vpu): npu_busy_time_us.
@@ -20,13 +21,81 @@ import threading
 import time
 from typing import Any
 
-import psutil
-
 log = logging.getLogger("localai.monitor")
 
 IS_WINDOWS = os.name == "nt"
-STATE: dict[str, Any] = {"cpu": None, "gpu": None, "npu": None, "gpu_note": "", "npu_note": "", "t": 0.0}
+STATE: dict[str, Any] = {"gpu": None, "npu": None, "gpu_note": "", "npu_note": "", "t": 0.0}
 _started = False
+
+
+# --------------------------------------------------------------------------- Windows: Adapter (D3DKMT)
+# Bekannte PCI-IDs der Intel-NPU (Meteor Lake, Arrow Lake, Lunar Lake, Panther Lake)
+INTEL_NPU_IDS = {0x7D1D, 0xAD1D, 0x643E, 0xB03E, 0xFD3E}
+
+
+def _luid_key(high: int, low: int) -> str:
+    return f"0x{high & 0xFFFFFFFF:08x}_0x{low & 0xFFFFFFFF:08x}"
+
+
+def windows_npu_luids() -> set[str]:
+    """LUIDs aller NPU-Adapter (ComputeOnly-Adapter oder bekannte Intel-NPU-Geräte-ID)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class LUID(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+    class ADAPTERINFO(ctypes.Structure):
+        _fields_ = [("hAdapter", ctypes.c_uint), ("AdapterLuid", LUID), ("NumOfSources", ctypes.c_ulong),
+                    ("bPrecisePresentRegionsPreferred", wintypes.BOOL)]
+
+    class ENUMADAPTERS2(ctypes.Structure):
+        _fields_ = [("NumAdapters", ctypes.c_ulong), ("pAdapters", ctypes.POINTER(ADAPTERINFO))]
+
+    class QUERYADAPTERINFO(ctypes.Structure):
+        _fields_ = [("hAdapter", ctypes.c_uint), ("Type", ctypes.c_int), ("pPrivateDriverData", ctypes.c_void_p),
+                    ("PrivateDriverDataSize", ctypes.c_uint)]
+
+    class DEVICE_IDS(ctypes.Structure):
+        _fields_ = [("VendorID", ctypes.c_uint), ("DeviceID", ctypes.c_uint), ("SubVendorID", ctypes.c_uint),
+                    ("SubSystemID", ctypes.c_uint), ("RevisionID", ctypes.c_uint), ("BusType", ctypes.c_uint)]
+
+    class QUERY_DEVICE_IDS(ctypes.Structure):
+        _fields_ = [("PhysicalAdapterIndex", ctypes.c_uint), ("DeviceIds", DEVICE_IDS)]
+
+    class CLOSEADAPTER(ctypes.Structure):
+        _fields_ = [("hAdapter", ctypes.c_uint)]
+
+    KMTQAITYPE_ADAPTERTYPE = 15
+    KMTQAITYPE_PHYSICALADAPTERDEVICEIDS = 31
+    COMPUTE_ONLY = 1 << 11  # D3DKMT_ADAPTERTYPE.ComputeOnly (WDDM 2.6+)
+    RENDER = 1 << 0
+
+    gdi = ctypes.WinDLL("gdi32")
+    enum = ENUMADAPTERS2(0, None)
+    if gdi.D3DKMTEnumAdapters2(ctypes.byref(enum)) != 0 or not enum.NumAdapters:
+        raise OSError("D3DKMTEnumAdapters2 fehlgeschlagen")
+    arr = (ADAPTERINFO * enum.NumAdapters)()
+    enum.pAdapters = ctypes.cast(arr, ctypes.POINTER(ADAPTERINFO))
+    if gdi.D3DKMTEnumAdapters2(ctypes.byref(enum)) != 0:
+        raise OSError("D3DKMTEnumAdapters2 fehlgeschlagen")
+    out: set[str] = set()
+    for i in range(enum.NumAdapters):
+        a = arr[i]
+        kind = ctypes.c_uint(0)
+        q = QUERYADAPTERINFO(a.hAdapter, KMTQAITYPE_ADAPTERTYPE, ctypes.cast(ctypes.byref(kind), ctypes.c_void_p),
+                             ctypes.sizeof(kind))
+        compute_only = gdi.D3DKMTQueryAdapterInfo(ctypes.byref(q)) == 0 and \
+            bool(kind.value & COMPUTE_ONLY) and not kind.value & RENDER
+        ids = QUERY_DEVICE_IDS(0, DEVICE_IDS())
+        q2 = QUERYADAPTERINFO(a.hAdapter, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS,
+                              ctypes.cast(ctypes.byref(ids), ctypes.c_void_p), ctypes.sizeof(ids))
+        known = gdi.D3DKMTQueryAdapterInfo(ctypes.byref(q2)) == 0 and ids.DeviceIds.VendorID == 0x8086 and \
+            ids.DeviceIds.DeviceID in INTEL_NPU_IDS
+        if compute_only or known:
+            out.add(_luid_key(a.AdapterLuid.HighPart, a.AdapterLuid.LowPart))
+        gdi.D3DKMTCloseAdapter(ctypes.byref(CLOSEADAPTER(a.hAdapter)))
+    return out
 
 
 # --------------------------------------------------------------------------- Windows (PDH)
@@ -69,6 +138,13 @@ class _Pdh:
                                           ctypes.byref(self.gpu)) != 0:
             raise OSError("Leistungsindikator 'GPU Engine' nicht verfügbar")
         self.pdh.PdhCollectQueryData(self.q)
+        try:
+            self.npu_luids = windows_npu_luids()
+            log.info("NPU-Adapter: %s", ", ".join(sorted(self.npu_luids)) or "keiner gefunden")
+        except Exception as exc:  # noqa: BLE001
+            log.info("NPU-Adapter nicht ermittelbar (%s) - erkenne sie an den Compute-Engines", exc)
+            self.npu_luids = set()
+        self.seen_npu: set[str] = set(self.npu_luids)
 
     def _array(self, counter: Any) -> list[tuple[str, float]]:
         ct, wt = self.ct, self.wt
@@ -99,6 +175,7 @@ class _Pdh:
             if not m:
                 continue
             luid, phys, eng, typ = m.groups()
+            luid = luid.lower()
             key = f"{phys}_{eng}"
             engines.setdefault(luid, {})
             engines[luid][key] = engines[luid].get(key, 0.0) + val
@@ -107,10 +184,13 @@ class _Pdh:
         for luid, eng in engines.items():
             util = min(100.0, max(eng.values()) if eng else 0.0)
             t = types.get(luid, set())
-            if "3d" in t:
-                gpu = util if gpu is None else max(gpu, util)
-            elif t and t <= {"compute", ""}:
+            if luid in self.npu_luids or (not self.npu_luids and t and all(x.startswith("compute") or not x for x in t)):
+                self.seen_npu.add(luid)
                 npu = util if npu is None else max(npu, util)
+            elif "3d" in t:
+                gpu = util if gpu is None else max(gpu, util)
+        if npu is None and self.seen_npu:
+            npu = 0.0  # NPU vorhanden, aber gerade von keinem Programm benutzt
         return gpu, npu
 
 
@@ -184,11 +264,9 @@ def _loop() -> None:
             STATE["gpu_note"] = "Keine Intel-GPU-Messwerte (sysfs) gefunden"
         if not src.npu_files:
             STATE["npu_note"] = "Keine NPU-Messwerte (intel_vpu, npu_busy_time_us) gefunden"
-    psutil.cpu_percent(None)
-    while True:
+    while src is not None:
         time.sleep(1.0)
         try:
-            STATE["cpu"] = round(psutil.cpu_percent(None), 1)
             if src is not None:
                 g, n = src.sample()
                 STATE["gpu"] = None if g is None else round(g, 1)

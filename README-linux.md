@@ -62,8 +62,9 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
     darunter (z. B. weil ein anderes Programm viel RAM braucht), wird das Modell gestoppt – mit Meldung.
     So hängt sich der Rechner nicht auf. Die Reserve lässt sich unter *Einstellungen & System → Speicher &
     Cache → RAM-Reserve* ändern. Die RAM-Ampel rechnet die Reserve schon mit ein.
-* **Anzeige oben**: **CPU**, **GPU** und **NPU** – Auslastung live in Prozent (wie im Task-Manager), daneben
-  der **RAM**. „–“ heisst: dieses Gerät lässt sich hier nicht messen (Mauszeiger darauf zeigt den Grund).
+* **Anzeige oben**: **GPU** und **NPU** – Auslastung live in Prozent (wie im Task-Manager), daneben der
+  **RAM**. Die NPU erscheint nur, wenn sie sich messen lässt. „–“ bei der GPU heisst: lässt sich hier nicht
+  messen (Mauszeiger darauf zeigt den Grund).
 * **Link einfügen** (oben unter *Modelle finden*): einen Hugging-Face-Link wie
   `https://huggingface.co/Qwen/Qwen4-35B-A3B` einfügen → *Öffnen*.
   * Link zu einem **GGUF- oder OpenVINO-Repo** → direkt die Dateiauswahl (Quantisierung, optional mmproj).
@@ -319,7 +320,7 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   `reasoning_effort`; sonst an/aus über `chat_template_kwargs.enable_thinking` und ein Denk-Budget
   (`thinking_budget_tokens`). Der eigene OpenVINO-Server setzt das Budget selbst um: Er stoppt nach N
   Denk-Tokens, schliesst den Denkblock (`</think>`) und lässt das Modell die Antwort schreiben.
-* **Auslastung** (`app/monitor.py`): CPU über psutil; Intel-GPU über die Stromspar-Zeit in sysfs
+* **Auslastung** (`app/monitor.py`): Intel-GPU über die Stromspar-Zeit in sysfs
   (xe: `gtidle/idle_residency_ms`, i915: `rc6_residency_ms`), NPU über `npu_busy_time_us` (intel_vpu), sekündlich.
 * **Download-Zustand**: `data/downloads.json` (Warteschlange, pausierte und unterbrochene Downloads);
   fertige 16-MB-Stücke stehen in `<datei>.part.json`, damit nach einer Unterbrechung höchstens die

@@ -50,8 +50,9 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
     darunter (z. B. weil ein anderes Programm viel RAM braucht), wird das Modell gestoppt – mit Meldung.
     So hängt sich der Rechner nicht auf. Die Reserve lässt sich unter *Einstellungen & System → Speicher &
     Cache → RAM-Reserve* ändern. Die RAM-Ampel rechnet die Reserve schon mit ein.
-* **Anzeige oben**: **CPU**, **GPU** und **NPU** – Auslastung live in Prozent (wie im Task-Manager), daneben
-  der **RAM**. „–“ heisst: dieses Gerät lässt sich hier nicht messen (Mauszeiger darauf zeigt den Grund).
+* **Anzeige oben**: **GPU** und **NPU** – Auslastung live in Prozent (wie im Task-Manager), daneben der
+  **RAM**. Die NPU erscheint nur, wenn sie sich messen lässt. „–“ bei der GPU heisst: lässt sich hier nicht
+  messen (Mauszeiger darauf zeigt den Grund).
 * **Link einfügen** (oben unter *Modelle finden*): einen Hugging-Face-Link wie
   `https://huggingface.co/Qwen/Qwen4-35B-A3B` einfügen → *Öffnen*.
   * Link zu einem **GGUF- oder OpenVINO-Repo** → direkt die Dateiauswahl (Quantisierung, optional mmproj).
@@ -271,8 +272,10 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   `reasoning_effort`; sonst an/aus über `chat_template_kwargs.enable_thinking` und ein Denk-Budget
   (`thinking_budget_tokens`). Der eigene OpenVINO-Server setzt das Budget selbst um: Er stoppt nach N
   Denk-Tokens, schliesst den Denkblock (`</think>`) und lässt das Modell die Antwort schreiben.
-* **Auslastung** (`app/monitor.py`): CPU über psutil; GPU und NPU über die Windows-Leistungsindikatoren
-  „GPU Engine – Auslastung“ (dieselbe Quelle wie der Task-Manager), sekündlich.
+* **Auslastung** (`app/monitor.py`): GPU und NPU über die Windows-Leistungsindikatoren „GPU Engine –
+  Auslastung“ (dieselbe Quelle wie der Task-Manager), sekündlich. Die NPU erscheint dort nur, solange ein
+  Programm sie benutzt; ihre Adapter-Kennung (LUID) wird darum beim Start über `D3DKMTEnumAdapters2`
+  ermittelt (reiner Rechenadapter bzw. bekannte Intel-NPU-Geräte-ID) – im Leerlauf zeigt sie dann 0 %.
 * **Download-Zustand**: `data/downloads.json` (Warteschlange, pausierte und unterbrochene Downloads);
   fertige 16-MB-Stücke stehen in `<datei>.part.json`, damit nach einer Unterbrechung höchstens die
   gerade laufenden Stücke neu geladen werden. Netzwerkfehler werden unbegrenzt wiederholt,
