@@ -12,7 +12,7 @@
 
   const S = {
     status: null, models: [], availability: null, stopped: false, hubKind: "gguf",
-    downloads: [], prevDownloadStates: {}, chats: LS.get("chats", []), activeChat: LS.get("activeChat", null),
+    gen: {}, downloads: [], prevDownloadStates: {}, chats: LS.get("chats", []), activeChat: LS.get("activeChat", null),
     generating: false, abort: null, attachment: null, recommended: [],
   };
 
@@ -204,8 +204,7 @@
     if (!confirmBox("Wirklich ALLES stoppen?\n\nAlle Modelle, laufenden Downloads und der Webserver werden beendet.\nUnterbrochene Downloads laufen beim nächsten Start automatisch weiter.\nZum Neustarten danach " + START() + " ausführen.")) return;
     try { await api("/api/shutdown", { body: {} }); } catch (e) { /* Server evtl. schon weg */ }
     S.stopped = true;
-    S.userStopped = true;
-    if (S.abort) S.abort.abort();
+    Object.values(S.gen).forEach(g => { g.userStopped = true; if (g.abort) g.abort.abort(); });
     $("#stoppedOverlay").classList.remove("hidden");
     $("#statusDot").className = "dot";
     $("#statusText").textContent = "Alles gestoppt";
@@ -891,7 +890,7 @@
     const box = $("#chatList");
     box.innerHTML = S.chats.map(c => `
       <div class="chat-item ${c.id === S.activeChat ? "active" : ""}" data-id="${c.id}">
-        <span class="t" title="${esc(c.title)}">${esc(c.title)}</span>
+        <span class="t" title="${esc(c.title)}">${S.gen[c.id] ? '<span class="spinner" title="Antwort läuft"></span> ' : ""}${esc(c.title)}</span>
         <button data-act="ren" title="Umbenennen">✎</button><button data-act="del" title="Löschen">🗑</button>
       </div>`).join("") || '<div class="muted small-text" style="padding:6px">Noch keine Chats.</div>';
     $$(".chat-item", box).forEach(el => el.addEventListener("click", (ev) => {
@@ -904,12 +903,12 @@
       }
       if (act === "del") {
         if (!confirmBox(`Chat „${c.title}“ löschen?`)) return;
+        if (S.gen[id]) stopGeneration(id);
         S.chats = S.chats.filter(x => x.id !== id);
         if (S.activeChat === id) S.activeChat = S.chats[0] ? S.chats[0].id : null;
         saveChats(); renderChatList(); renderMessages();
         return;
       }
-      if (S.generating) { toast("Bitte erst die laufende Antwort stoppen."); return; }
       S.activeChat = id; saveChats(); renderChatList(); renderMessages();
     }));
   }
@@ -1021,6 +1020,7 @@
 
   function updateChatAvailability() {
     renderModelPicker();
+    updateComposer();
     const e = chatEngine();
     const ready = !!e;
     const anyLoading = engList().some(x => x.state === "loading");
@@ -1076,21 +1076,25 @@
   });
   function clearAttachment() { S.attachment = null; $("#attachPreview").classList.add("hidden"); $("#attachPreview").innerHTML = ""; $("#attachInput").value = ""; }
 
-  function setGenerating(on) {
-    S.generating = on;
+  // Jeder Chat kann gleichzeitig eine eigene Antwort schreiben lassen (z. B. Chat 1 mit dem Modell auf der
+  // GPU, Chat 2 mit dem Modell auf der NPU). S.gen[chatId] = laufende Antwort dieses Chats.
+  function updateComposer() {
+    const c = currentChat(), on = !!(c && S.gen[c.id]);
     $("#sendBtn").classList.toggle("hidden", on);
     $("#stopGenBtn").classList.toggle("hidden", !on);
   }
 
-  async function stopGeneration() {
-    try { await api("/api/chat/stop", { body: S.curJob ? { job_id: S.curJob } : {} }); } catch (e) { /* egal */ }
+  async function stopGeneration(chatId) {
+    const id = typeof chatId === "string" ? chatId : (currentChat() || {}).id;
+    const g = id && S.gen[id];
+    if (!g) return;
+    try { await api("/api/chat/stop", { body: g.job ? { job_id: g.job } : {} }); } catch (e) { /* egal */ }
     // Falls der Server nicht antwortet: nach 4 s lokal beenden
-    const ab = S.abort;
-    setTimeout(() => { if (S.abort === ab && ab) { S.userStopped = true; ab.abort(); } }, 4000);
+    setTimeout(() => { if (S.gen[id] === g && g.abort) { g.userStopped = true; g.abort.abort(); } }, 4000);
   }
 
   async function send() {
-    if (S.generating) return;
+    if (currentChat() && S.gen[currentChat().id]) return;
     const text = input.value.trim();
     if (!text && !S.attachment) return;
     const e = chatEngine();
@@ -1127,9 +1131,8 @@
   async function followJob(c, asst, firstRequest) {
     const box = $("#messages");
     let lastRender = 0, lastSave = 0, received = 0, finished = false, warned = false, tries = 0;
-    S.curJob = asst.job || null;
-    setGenerating(true);
-    S.userStopped = false;
+    const g = S.gen[c.id] = { job: asst.job || null, abort: null, userStopped: false };
+    updateComposer(); renderChatList();
 
     const apply = (ev) => {
       if (ev.type === "delta") asst.content += ev.text;
@@ -1155,9 +1158,9 @@
 
     let request = firstRequest;
     while (!finished && !S.stopped) {
-      S.abort = new AbortController();
+      g.abort = new AbortController();
       try {
-        const r = await request(S.abort.signal);
+        const r = await request(g.abort.signal);
         if (r.status === 404) {  // Server kennt die Antwort nicht mehr (neu gestartet)
           asst.stopped = true; asst.interrupted = true; finished = true; break;
         }
@@ -1186,7 +1189,7 @@
           redraw(false);
         }
       } catch (err) {
-        if (err.name === "AbortError" && (S.userStopped || S.stopped)) { asst.stopped = true; finished = true; break; }
+        if (err.name === "AbortError" && (g.userStopped || S.stopped)) { asst.stopped = true; finished = true; break; }
       }
       if (finished || S.stopped) break;
       // Verbindung unterbrochen -> warten und neu anhängen (die Antwort läuft im Server weiter)
@@ -1196,8 +1199,10 @@
       request = (signal) => fetch(`/api/chat/jobs/${encodeURIComponent(asst.job)}/stream?from=${received}`, { signal });
     }
     delete asst.job;
-    setGenerating(false); S.abort = null;
+    if (S.gen[c.id] === g) delete S.gen[c.id];
     saveChats(); redraw(true);
+    updateComposer(); renderChatList();
+    if (currentChat() !== c && !asst.error) toast(`Antwort fertig im Chat „${c.title}“.`, "ok");
   }
 
   // Nach Neuladen der Seite: laufende/fertige Antworten wieder anhängen
@@ -1205,18 +1210,17 @@
     for (const c of S.chats) {
       const asst = c.messages[c.messages.length - 1];
       if (!asst || asst.role !== "assistant" || !asst.job) continue;
-      if (S.activeChat !== c.id) { S.activeChat = c.id; saveChats(); renderChatList(); renderMessages(); }
-      // alles ab Beginn neu abholen (der Server hat die komplette Antwort)
+      // alles ab Beginn neu abholen (der Server hat die komplette Antwort) - alle Chats gleichzeitig
       const backup = { content: asst.content, reasoning: asst.reasoning };
       asst.content = ""; asst.reasoning = "";
       let gotAny = false;
-      await followJob(c, asst, async (signal) => {
+      followJob(c, asst, async (signal) => {
         const r = await fetch(`/api/chat/jobs/${encodeURIComponent(asst.job)}/stream?from=0`, { signal });
         gotAny = r.ok;
         return r;
+      }).then(() => {
+        if (!gotAny && !asst.content) { asst.content = backup.content; asst.reasoning = backup.reasoning; saveChats(); renderMessages(); }
       });
-      if (!gotAny && !asst.content) { asst.content = backup.content; asst.reasoning = backup.reasoning; saveChats(); renderMessages(); }
-      return;  // nur eine Antwort gleichzeitig
     }
   }
 
@@ -1338,7 +1342,8 @@
     const u = asked ? pre : await checkUpdate(true);
     if (!u) { $("#modalBody").innerHTML = '<div class="note err">Keine Verbindung zum LocalAI-Server.</div>'; return; }
     const busy = [];
-    if (S.generating) busy.push("Eine laufende Chat-Antwort wird abgebrochen.");
+    const nGen = Object.keys(S.gen).length;
+    if (nGen) busy.push(nGen > 1 ? `${nGen} laufende Chat-Antworten werden abgebrochen.` : "Eine laufende Chat-Antwort wird abgebrochen.");
     if (engList().length) busy.push(engList().length > 1 ? "Die geladenen Modelle werden entladen (danach einfach neu laden)." : "Das geladene Modell wird entladen (danach einfach neu laden).");
     if (S.status && S.status.downloads_active) busy.push("Laufende Downloads werden unterbrochen und laufen nach dem Neustart automatisch weiter.");
     let html = `<div class="kv"><div class="k">Installiert</div><div class="v">${fmtVersion(u.current)}</div>

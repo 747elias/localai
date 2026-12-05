@@ -355,6 +355,7 @@ class ChatJob:
         self.stop_ev = asyncio.Event()
         self.changed = asyncio.Event()
         self.task: asyncio.Task | None = None
+        self.user_cancel = False  # vom Nutzer gestoppt, bevor die Engine angefangen hat
 
     def push(self, obj: dict[str, Any]) -> None:
         self.events.append(_sse(obj))
@@ -465,6 +466,10 @@ async def _produce(job: ChatJob, base: str, body: dict[str, Any], fmt: str) -> N
         log.warning("Chat-Verbindung zur Engine verloren: %s", exc)
         job.push({"type": "error", "message": "Verbindung zur Engine verloren. Ist das Modell noch geladen?"})
     except asyncio.CancelledError:
+        if job.user_cancel:  # wartete noch auf die Engine (z. B. dasselbe Modell schreibt gerade in einem anderen Chat)
+            job.push({"type": "done", "stopped": True, "stats": {"tokens": 0, "ttft": None, "tps": None,
+                                                                 "total": time.perf_counter() - t0}})
+            return
         job.push({"type": "error", "message": "Der Server wurde beendet."})
         raise
     except Exception as exc:  # noqa: BLE001
@@ -619,6 +624,12 @@ async def chat_stop(payload: dict[str, Any] = Body(default={})) -> dict[str, Any
             ev.set()
     for job in jobs:
         job.stop_ev.set()
+        if not job.events and not job.done and job.task:
+            # Noch kein Text: Anfrage wartet evtl. noch auf die Engine -> nur diese Anfrage abbrechen
+            # (ein /v1/cancel würde sonst die Antwort eines ANDEREN Chats am selben Modell stoppen)
+            job.user_cancel = True
+            job.task.cancel()
+            continue
         if job.model.get("format") == "openvino" and job.model.get("base") and not job.done:
             try:
                 async with httpx.AsyncClient(timeout=3, trust_env=False) as c:

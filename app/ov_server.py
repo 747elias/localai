@@ -140,6 +140,9 @@ def _worker(messages: list[dict[str, str]], body: dict[str, Any], q: "queue.Queu
     import openvino_genai as ov_genai
 
     with GEN_LOCK:
+        if cancel_ev.is_set():  # während des Wartens abgebrochen (Client weg / gestoppt)
+            q.put(("done", {"usage": {}}))
+            return
         CURRENT_CANCEL["ev"] = cancel_ev
         try:
             pipe = STATE["pipe"]
@@ -234,9 +237,8 @@ async def chat_completions(request: Request) -> Any:
                 for m in body.get("messages", [])]
     stream = bool(body.get("stream"))
     q: "queue.Queue[tuple[str, Any]]" = queue.Queue()
-    # Eine laufende Generierung abbrechen, damit die neue Anfrage nicht ewig wartet
-    if CURRENT_CANCEL["ev"] is not None:
-        CURRENT_CANCEL["ev"].set()
+    # Läuft schon eine Antwort (z. B. aus einem anderen Chat), wartet diese Anfrage, bis das Modell frei ist.
+    # Trennt ein Client die Verbindung, wird seine Anfrage sofort abgebrochen (siehe gen(): finally).
     cancel_ev = threading.Event()
     threading.Thread(target=_worker, args=(messages, body, q, cancel_ev), daemon=True).start()
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]

@@ -100,6 +100,11 @@ Oben gibt es vier Bereiche: **Chat** (Startseite), **Meine Modelle**, **Modelle 
   **🤖 Modell** (oben im Chat): Sind mehrere Modelle geladen, wählst du hier, welches antwortet. Jeder Chat
   merkt sich sein Modell; du kannst auch mitten im Chat wechseln – unter jeder Antwort steht, welches Modell
   sie geschrieben hat.
+  **Mehrere Chats gleichzeitig**: Während ein Chat noch schreibt, kannst du in einem anderen Chat schon die
+  nächste Frage stellen – z. B. Chat 1 mit dem Modell auf der GPU und Chat 2 mit dem Modell auf der NPU. Ein
+  Kreis in der Chatliste zeigt, welche Chats gerade schreiben. Mit verschiedenen Modellen laufen die Antworten
+  wirklich gleichzeitig (am schnellsten auf verschiedenen Geräten, auf demselben Gerät teilen sie sich die
+  Leistung). Benutzen zwei Chats dasselbe OpenVINO-Modell, wartet die zweite Antwort, bis die erste fertig ist.
   **🧠 Denken** (oben im Chat): wie viel ein „denkendes“ Modell (z. B. Qwen3, DeepSeek-R1, gpt-oss) vor der
   Antwort nachdenkt – *Automatisch* (wie das Modell es will), *Aus* (direkt antworten, viel schneller),
   *Wenig* / *Mittel* / *Viel* (Nachdenken auf ca. 500 / 2 000 / 8 000 Tokens begrenzt, danach wird
@@ -282,7 +287,8 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   sonst das am längsten nicht benutzte Modell stoppen; danach neu messen. Die Reserve fliesst auch in RAM-Ampel und SSD-Modus-Berechnung ein.
 * **Mehrere Modelle** (`app/runner.py`): `EngineManager` hält pro Modell eine `Engine` (eigener Prozess,
   eigener Port ab 8781, eigenes Log). `/api/status` liefert alle als `engines`; der Chat schickt `model_id`
-  mit, Stoppen gilt nur für die eigene Antwort (`job_id`).
+  mit, Stoppen gilt nur für die eigene Antwort (`job_id`). Antworten laufen pro Chat (mehrere gleichzeitig);
+  `ov_server` stellt gleichzeitige Anfragen in eine Warteschlange, statt die laufende abzubrechen.
 * **Restzeit beim Laden**: llama-server meldet über `/models/sse` den Fortschritt beim Einlesen der Gewichte;
   daraus und aus der gespeicherten Ladezeit (gleitender Mittelwert in `data/stats.json`, `load_times`) wird
   die Restzeit berechnet. OpenVINO meldet keinen Fortschritt – dort zählt die letzte gemessene Ladezeit.
