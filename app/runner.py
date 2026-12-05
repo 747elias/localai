@@ -1,4 +1,4 @@
-"""Engine-Manager: genau EIN Modell gleichzeitig (llama-server oder ov_server)."""
+"""Engine-Manager: mehrere Modelle gleichzeitig, pro Modell ein Engine-Prozess (llama-server oder ov_server)."""
 from __future__ import annotations
 
 import json
@@ -24,8 +24,10 @@ ENGINE_LOG = LOGS_DIR / "engine.log"
 LOAD_TIMEOUT = 30 * 60  # NPU-Erstkompilierung grosser Modelle kann dauern
 
 
-def find_free_port(start: int = ENGINE_PORT_START, count: int = 100) -> int:
+def find_free_port(start: int = ENGINE_PORT_START, count: int = 100, exclude: set[int] | None = None) -> int:
     for port in range(start, start + count):
+        if exclude and port in exclude:
+            continue
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             if os.name != "nt":
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -109,12 +111,18 @@ def _private_mem(p: psutil.Process) -> int:
     return int(mi.rss - shared) if shared is not None else int(mi.rss)
 
 
-class EngineManager:
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
+class Engine:
+    """Ein geladenes Modell: eigener Engine-Prozess, eigener Port, eigenes Log."""
+
+    def __init__(self, mgr: "EngineManager", slot: int) -> None:
+        self.mgr = mgr
+        self.slot = slot
+        self._lock = mgr._lock
         self._proc: subprocess.Popen | None = None
         self._gen = 0
         self.state: dict[str, Any] = self._idle()
+        self.log_path = ENGINE_LOG if slot == 1 else LOGS_DIR / f"engine-{slot}.log"
+        self.last_used = time.time()
 
     @staticmethod
     def _idle() -> dict[str, Any]:
@@ -139,6 +147,8 @@ class EngineManager:
             except psutil.Error:
                 pass
         st["rss"] = rss
+        st["slot"] = self.slot
+        st["last_used"] = self.last_used
         if st["state"] == "loading":
             st.update(self._eta())
         for k in ("_w_first", "_w_done", "_p"):
@@ -201,8 +211,8 @@ class EngineManager:
             return f"http://127.0.0.1:{self.state['port']}"
         return None
 
-    def load(self, model: dict[str, Any], device: str, ctx: int, ngl: int | None = None,
-             use_mmproj: bool = True, ssd: dict[str, Any] | None = None) -> None:
+    def start(self, model: dict[str, Any], device: str, ctx: int, ngl: int | None = None,
+              use_mmproj: bool = True, ssd: dict[str, Any] | None = None) -> None:
         with self._lock:
             self._stop_proc()
             self._gen += 1
@@ -215,14 +225,11 @@ class EngineManager:
         threading.Thread(target=self._load_worker, args=(gen, model, device, ctx, ngl, use_mmproj, ssd),
                          daemon=True, name="engine-load").start()
 
-    def unload(self) -> None:
+    def stop(self) -> None:
         with self._lock:
             self._gen += 1
             self._stop_proc()
             self.state = self._idle()
-
-    def shutdown(self) -> None:
-        self.unload()
 
     def engine_pid(self) -> int | None:
         return self._proc.pid if self._proc and self._proc.poll() is None else None
@@ -239,7 +246,7 @@ class EngineManager:
         with self._lock:
             if gen != self._gen:
                 return
-            log.error("Laden fehlgeschlagen: %s\n%s", msg, detail)
+            log.error("Laden fehlgeschlagen (%s): %s\n%s", self.state.get("model_name"), msg, detail)
             self._stop_proc()
             self.state["state"] = "error"
             self.state["error"] = msg
@@ -280,7 +287,9 @@ class EngineManager:
     def _load_worker(self, gen: int, model: dict[str, Any], device: str, ctx: int, ngl: int | None,
                      use_mmproj: bool, ssd: dict[str, Any] | None = None) -> None:
         try:
-            port = find_free_port()
+            with self._lock:
+                port = find_free_port(exclude=self.mgr.used_ports(self))
+                self.state["port"] = port
             cmd, cwd, env = self._build_cmd(model, device, ctx, ngl, use_mmproj, port, ssd)
             log.info("Engine-Befehl: %s", " ".join(cmd))
         except Exception as exc:  # noqa: BLE001
@@ -290,7 +299,7 @@ class EngineManager:
             if gen != self._gen:
                 return
             try:
-                p = proc.spawn(cmd, log_file=ENGINE_LOG, cwd=cwd, env=env, kind="engine")
+                p = proc.spawn(cmd, log_file=self.log_path, cwd=cwd, env=env, kind="engine")
             except OSError as exc:
                 self._fail(gen, f"Engine konnte nicht gestartet werden: {exc}", "")
                 return
@@ -314,7 +323,7 @@ class EngineManager:
                 code = p.poll()
                 if code is not None:
                     time.sleep(0.3)
-                    lines = tail(ENGINE_LOG, 200)
+                    lines = tail(self.log_path, 200)
                     self._fail(gen, explain_failure(lines, code),
                                error_excerpt(lines) or f"Engine beendet mit Code {code}")
                     return
@@ -343,13 +352,13 @@ class EngineManager:
                             err = r.json().get("error") or ""
                         except ValueError:
                             err = r.text
-                        lines = tail(ENGINE_LOG, 200)
+                        lines = tail(self.log_path, 200)
                         self._fail(gen, explain_failure(lines + [err], None), err or error_excerpt(lines))
                         return
                 except httpx.HTTPError:
                     pass
                 time.sleep(0.5)
-        self._fail(gen, "Zeitüberschreitung beim Laden des Modells.", error_excerpt(tail(ENGINE_LOG)))
+        self._fail(gen, "Zeitüberschreitung beim Laden des Modells.", error_excerpt(tail(self.log_path)))
 
     def _follow_progress(self, gen: int, port: int) -> None:
         """llama-server meldet den Ladefortschritt über /models/sse (neuere Versionen)."""
@@ -422,10 +431,6 @@ class EngineManager:
                 self.state["reasoning"] = {"thinks": thinks, "levels": levels, "toggle": toggle,
                                            "budget": self.state.get("format") == "gguf" or toggle}
 
-    # ------------------------------------------------------------------ RAM-Wächter
-    def start_watchdog(self) -> None:
-        threading.Thread(target=self._watchdog, daemon=True, name="ram-watchdog").start()
-
     def _engine_file_pages(self) -> int:
         """Windows: eingeblendete Modelldatei-Seiten der Engine (vom System jederzeit freigebbar,
         zählen aber nicht als "verfügbar"). Linux zählt sie schon in "available" mit."""
@@ -444,59 +449,151 @@ class EngineManager:
             pass
         return total
 
-    def _watchdog(self) -> None:
-        """Hält immer die eingestellte RAM-Reserve frei (Standard 500 MB): fällt der freie RAM darunter,
-        wird das Laden abgebrochen bzw. das Modell gestoppt - bevor der Rechner hängt."""
-        low = 0
-        while True:
-            time.sleep(0.3)
-            try:
-                st = self.state.get("state")
-                reserve = config.ram_reserve()
-                if st not in ("loading", "ready") or self._proc is None or reserve <= 0:
-                    low = 0
-                    continue
-                avail = psutil.virtual_memory().available + self._engine_file_pages()
-                low = low + 1 if avail < reserve else 0
-                if low < 2:
-                    continue
-                low = 0
-                mb, res_mb = avail // (1024 * 1024), reserve // (1024 * 1024)
-                with self._lock:
-                    if self.state.get("state") not in ("loading", "ready"):
-                        continue
-                    was = self.state["state"]
-                    self._gen += 1
-                    self._stop_proc()
-                    if was == "loading":
-                        msg = (f"Laden abgebrochen: Es wären weniger als {res_mb} MB RAM frei geblieben "
-                               f"(nur noch {mb} MB). Kleinere Kontextgrösse, kleineres Modell oder den "
-                               "SSD-Modus wählen, bzw. andere Programme schliessen.")
-                    else:
-                        msg = (f"Modell gestoppt: Nur noch {mb} MB RAM frei (Mindestreserve {res_mb} MB). "
-                               "Andere Programme schliessen oder ein kleineres Modell / kleineren Kontext wählen.")
-                    log.warning("RAM-Wächter: %s", msg)
-                    self.state["state"] = "error"
-                    self.state["error"] = msg
-                    self.state["error_detail"] = ""
-                    self.state["pid"] = None
-                    self.state["stopped_by_watchdog"] = True
-            except Exception:  # noqa: BLE001
-                log.exception("RAM-Wächter")
-                time.sleep(2)
+    def kill_for_ram(self, mb: int, res_mb: int) -> str:
+        """Vom RAM-Wächter: Laden abbrechen bzw. Modell stoppen (Zustand "error" mit Meldung)."""
+        with self._lock:
+            was = self.state["state"]
+            self._gen += 1
+            self._stop_proc()
+            name = self.state.get("model_name") or "Modell"
+            if was == "loading":
+                msg = (f"Laden abgebrochen ({name}): Es wären weniger als {res_mb} MB RAM frei geblieben "
+                       f"(nur noch {mb} MB). Ein anderes Modell entladen, kleinere Kontextgrösse, kleineres "
+                       "Modell oder den SSD-Modus wählen, bzw. andere Programme schliessen.")
+            else:
+                msg = (f"Modell gestoppt ({name}): Nur noch {mb} MB RAM frei (Mindestreserve {res_mb} MB). "
+                       "Ein anderes Modell entladen, andere Programme schliessen oder ein kleineres Modell / "
+                       "kleineren Kontext wählen.")
+            log.warning("RAM-Wächter: %s", msg)
+            self.state["state"] = "error"
+            self.state["error"] = msg
+            self.state["error_detail"] = ""
+            self.state["pid"] = None
+            self.state["stopped_by_watchdog"] = True
+            return msg
 
     def check_alive(self) -> None:
         """Abgestuerzte Engine erkennen (wird vom Status-Endpunkt aufgerufen)."""
         with self._lock:
             p = self._proc
             if self.state["state"] == "ready" and p is not None and p.poll() is not None:
-                lines = tail(ENGINE_LOG, 200)
+                lines = tail(self.log_path, 200)
                 code = p.returncode
                 self._proc = None
                 proc.unregister(p.pid)
                 self.state["state"] = "error"
                 self.state["error"] = "Die Engine wurde unerwartet beendet. " + explain_failure(lines, code)
                 self.state["error_detail"] = error_excerpt(lines)
+
+
+class EngineManager:
+    """Mehrere Modelle gleichzeitig: pro Modell eine Engine (Schlüssel = Modell-ID)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.engines: dict[str, Engine] = {}
+
+    # ------------------------------------------------------------------ Auswahl
+    def list(self) -> list[Engine]:
+        with self._lock:
+            return sorted(self.engines.values(), key=lambda e: e.state.get("started_at") or 0)
+
+    def get(self, model_id: str | None = None) -> Engine | None:
+        """Engine eines Modells; ohne ID: die zuletzt benutzte bereite (sonst irgendeine)."""
+        with self._lock:
+            if model_id:
+                return self.engines.get(model_id)
+            ready = [e for e in self.engines.values() if e.state["state"] == "ready"]
+            pool = ready or list(self.engines.values())
+            return max(pool, key=lambda e: e.last_used) if pool else None
+
+    def used_ports(self, me: Engine | None = None) -> set[int]:
+        return {int(e.state["port"]) for e in self.engines.values() if e is not me and e.state.get("port")}
+
+    def status_list(self) -> list[dict[str, Any]]:
+        return [e.status() for e in self.list()]
+
+    def primary_status(self) -> dict[str, Any]:
+        """Für ältere Oberflächen: das "Haupt"-Modell (lädt gerade, sonst zuletzt benutzt)."""
+        loading = [e for e in self.list() if e.state["state"] == "loading"]
+        e = loading[-1] if loading else self.get()
+        if e:
+            return e.status()
+        st = Engine._idle()
+        st["rss"] = 0
+        return st
+
+    def total_rss(self) -> int:
+        return sum(s.get("rss") or 0 for s in self.status_list())
+
+    def busy(self) -> bool:
+        return any(e.state["state"] in ("loading", "ready") for e in self.list())
+
+    # ------------------------------------------------------------------ Laden / Entladen
+    def load(self, model: dict[str, Any], device: str, ctx: int, ngl: int | None = None,
+             use_mmproj: bool = True, ssd: dict[str, Any] | None = None) -> Engine:
+        """Lädt ein Modell ZUSÄTZLICH zu den schon geladenen. Ist genau dieses Modell schon geladen,
+        wird es mit den neuen Einstellungen neu gestartet."""
+        with self._lock:
+            e = self.engines.get(model["id"])
+            if e is None:
+                used = {x.slot for x in self.engines.values()}
+                slot = next(i for i in range(1, 1000) if i not in used)
+                e = self.engines[model["id"]] = Engine(self, slot)
+            e.last_used = time.time()
+            e.start(model, device, ctx, ngl, use_mmproj, ssd)
+            return e
+
+    def unload(self, model_id: str | None = None) -> None:
+        """Ein Modell entladen - ohne ID alle."""
+        with self._lock:
+            targets = [model_id] if model_id else list(self.engines)
+            for mid in targets:
+                e = self.engines.pop(mid, None)
+                if e:
+                    e.stop()
+
+    def shutdown(self) -> None:
+        self.unload()
+
+    def check_alive(self) -> None:
+        for e in self.list():
+            e.check_alive()
+
+    def touch(self, model_id: str) -> None:
+        e = self.engines.get(model_id)
+        if e:
+            e.last_used = time.time()
+
+    # ------------------------------------------------------------------ RAM-Wächter
+    def start_watchdog(self) -> None:
+        threading.Thread(target=self._watchdog, daemon=True, name="ram-watchdog").start()
+
+    def _watchdog(self) -> None:
+        """Hält immer die eingestellte RAM-Reserve frei (Standard 500 MB): fällt der freie RAM darunter,
+        wird zuerst ein laufender Ladevorgang abgebrochen, sonst das am längsten nicht benutzte Modell
+        gestoppt - bevor der Rechner hängt. Danach wird neu gemessen."""
+        low = 0
+        while True:
+            time.sleep(0.3)
+            try:
+                reserve = config.ram_reserve()
+                active = [e for e in self.list() if e.state.get("state") in ("loading", "ready") and e._proc]
+                if not active or reserve <= 0:
+                    low = 0
+                    continue
+                avail = psutil.virtual_memory().available + sum(e._engine_file_pages() for e in active)
+                low = low + 1 if avail < reserve else 0
+                if low < 2:
+                    continue
+                low = 0
+                loading = [e for e in active if e.state["state"] == "loading"]
+                victim = loading[-1] if loading else min(active, key=lambda e: e.last_used)
+                victim.kill_for_ram(avail // (1024 * 1024), reserve // (1024 * 1024))
+                time.sleep(1.0)  # Speicher freigeben lassen, dann neu messen
+            except Exception:  # noqa: BLE001
+                log.exception("RAM-Wächter")
+                time.sleep(2)
 
 
 def ssd_flags(exe: Path, ssd: dict[str, Any], device: str, model: dict[str, Any],

@@ -30,9 +30,12 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
 ## Bedienung
 
 * **Konsolenfenster offen lassen** – solange es offen ist, läuft LocalAI.
-* **Meine Modelle**: Gerät (CPU/GPU/NPU) und Kontextgrösse wählen → *Laden*. Es ist immer nur EIN Modell
-  geladen; beim Laden eines anderen wird das alte sauber beendet. Die Ampel zeigt, ob das Modell in den
-  freien Arbeitsspeicher passt. **Standardgerät ist die GPU**, wenn sie verfügbar ist (sonst CPU).
+* **Meine Modelle**: Gerät (CPU/GPU/NPU) und Kontextgrösse wählen → *Laden*.
+  **Mehrere Modelle gleichzeitig**: Jedes weitere *Laden* lädt das Modell **zusätzlich** – die schon
+  geladenen bleiben. Jedes Modell läuft in seiner eigenen Engine (auch gemischt, z. B. eins auf der GPU,
+  eins auf der NPU). *Entladen* auf der Karte entlädt nur dieses Modell, *Alle entladen* (oben, ab zwei
+  geladenen Modellen) alle. Die Ampel zeigt, ob das Modell **zusätzlich** in den freien Arbeitsspeicher
+  passt – reicht der RAM nicht, zuerst ein anderes Modell entladen. **Standardgerät ist die GPU**, wenn sie verfügbar ist (sonst CPU).
   * Oben steht, wie viel Platz **alle Modelle auf der SSD** belegen (und wie viel auf dem Laufwerk frei ist);
     jede Karte zeigt ihre eigene Belegung (💾) und die **Parameterzahl** (z. B. `8B`, bei MoE `30B · aktiv 3B`
     – direkt aus der GGUF-Datei gezählt).
@@ -47,7 +50,8 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
     gemessenen Ladezeit vom letzten Mal – beim allerersten Laden ist sie nur geschätzt.
   * **Mindestens 500 MB RAM bleiben immer frei**: Ein Wächter prüft laufend den freien Arbeitsspeicher.
     Würde er beim Laden unter die Reserve fallen, bricht LocalAI das Laden ab; fällt er während der Benutzung
-    darunter (z. B. weil ein anderes Programm viel RAM braucht), wird das Modell gestoppt – mit Meldung.
+    darunter (z. B. weil ein anderes Programm viel RAM braucht), wird ein Modell gestoppt – mit Meldung.
+    Sind mehrere geladen, trifft es das, das am längsten nicht benutzt wurde.
     So hängt sich der Rechner nicht auf. Die Reserve lässt sich unter *Einstellungen & System → Speicher &
     Cache → RAM-Reserve* ändern. Die RAM-Ampel rechnet die Reserve schon mit ein.
 * **Anzeige oben**: **GPU** und **NPU** – Auslastung live in Prozent (wie im Task-Manager), daneben der
@@ -85,6 +89,9 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
   Seite offen ist. Gestoppt wird sie nur mit dem Stopp-Knopf.
 * **Chat**: Streaming, Markdown, Codeblöcke mit Kopier-Button, Systemprompt/Temperatur/max. Tokens,
   „Antwort stoppen“, Anzeige *Zeit bis zum ersten Token* und *Tokens/Sekunde*.
+  **🤖 Modell** (oben im Chat): Sind mehrere Modelle geladen, wählst du hier, welches antwortet. Jeder Chat
+  merkt sich sein Modell; du kannst auch mitten im Chat wechseln – unter jeder Antwort steht, welches Modell
+  sie geschrieben hat.
   **🧠 Denken** (oben im Chat): wie viel ein „denkendes“ Modell (z. B. Qwen3, DeepSeek-R1, gpt-oss) vor der
   Antwort nachdenkt – *Automatisch* (wie das Modell es will), *Aus* (direkt antworten, viel schneller),
   *Wenig* / *Mittel* / *Viel* (Nachdenken auf ca. 500 / 2 000 / 8 000 Tokens begrenzt, danach wird
@@ -185,7 +192,7 @@ main\
   models\openvino\<owner>--<repo>\...    heruntergeladene OpenVINO-Modelle
   engines\llamacpp-cpu\, engines\llamacpp-vulkan\
   cache\                OpenVINO-Kompilate (GPU/NPU) und Hugging-Face-Zwischendateien
-  logs\                 server.log, engine.log, downloads.log, update.log, selfupdate.log, start.log
+  logs\                 server.log, engine.log (+ engine-2.log … pro weiterem Modell), downloads.log, update.log, selfupdate.log, start.log
   data\config.json      Einstellungen (HF-Token)
   data\pids.json        laufende Prozesse (zum Aufräumen nach Abstürzen)
   data\downloads.json   Download-Warteschlange (unterbrochene Downloads laufen weiter)
@@ -263,8 +270,11 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   der Rechenzeit → Ø = Tokens / Zeit (lange Antworten zählen stärker). Antworten unter 8 Tokens werden
   nicht gezählt. Gemessen wird im Server, also auch, wenn der Browser zwischendurch zu ist.
 * **RAM-Wächter** (`app/runner.py`): prüft alle 0,3 s den freien Arbeitsspeicher. Zweimal hintereinander
-  unter der Reserve (`ram_reserve_mb` in `data/settings.json`, Standard 500) → Laden abbrechen bzw. Modell
-  stoppen. Die Reserve fliesst auch in RAM-Ampel und SSD-Modus-Berechnung ein.
+  unter der Reserve (`ram_reserve_mb` in `data/settings.json`, Standard 500) → laufendes Laden abbrechen,
+  sonst das am längsten nicht benutzte Modell stoppen; danach neu messen. Die Reserve fliesst auch in RAM-Ampel und SSD-Modus-Berechnung ein.
+* **Mehrere Modelle** (`app/runner.py`): `EngineManager` hält pro Modell eine `Engine` (eigener Prozess,
+  eigener Port ab 8781, eigenes Log). `/api/status` liefert alle als `engines`; der Chat schickt `model_id`
+  mit, Stoppen gilt nur für die eigene Antwort (`job_id`).
 * **Restzeit beim Laden**: llama-server meldet über `/models/sse` den Fortschritt beim Einlesen der Gewichte;
   daraus und aus der gespeicherten Ladezeit (gleitender Mittelwert in `data/stats.json`, `load_times`) wird
   die Restzeit berechnet. OpenVINO meldet keinen Fortschritt – dort zählt die letzte gemessene Ladezeit.

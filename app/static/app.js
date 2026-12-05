@@ -93,6 +93,11 @@
   // ------------------------------------------------------------------ Status / Kopfzeile
   const STATE_TXT = { idle: "bereit zum Laden", loading: "lädt …", ready: "bereit", error: "Fehler" };
 
+  // Mehrere Modelle können gleichzeitig geladen sein: S.status.engines = Liste (eine Engine pro Modell)
+  const engList = () => (S.status && S.status.engines) || [];
+  const engOf = (id) => engList().find(e => e.model_id === id) || null;
+  const readyEngines = () => engList().filter(e => e.state === "ready");
+
   async function pollStatus() {
     if (S.stopped) return;
     try {
@@ -100,14 +105,22 @@
       const prev = S.status;
       S.status = st;
       renderHeader();
-      const e = st.engine;
-      if (prev && prev.engine.state !== e.state) {
-        if (e.state === "ready") toast(`Modell geladen: ${e.model_name} (${e.device})`, "ok");
-        if (e.state === "error") toast((prev.engine.state === "ready" ? "" : e.stopped_by_watchdog ? "" : "Laden fehlgeschlagen: ") + (e.error || ""), "error");
-        if (e.state === "ready") updateThinkHint();
-        if (S.tab === "models") loadModels();
-        updateChatAvailability();
+      if (prev) {
+        const before = {}; (prev.engines || []).forEach(e => { before[e.model_id] = e.state; });
+        let changed = (prev.engines || []).length !== (st.engines || []).length;
+        for (const e of st.engines || []) {
+          const was = before[e.model_id];
+          if (was === e.state) continue;
+          changed = true;
+          if (e.state === "ready") toast(`Modell geladen: ${e.model_name} (${e.device})`, "ok");
+          if (e.state === "error") toast((was === "ready" || e.stopped_by_watchdog ? "" : "Laden fehlgeschlagen: ") + (e.error || ""), "error");
+        }
+        if (changed) {
+          if (S.tab === "models") loadModels();
+          updateChatAvailability();
+        }
       }
+      else updateChatAvailability();  // erste Statusabfrage nach dem Öffnen der Seite
       if (prev && prev.update.running && !st.update.running && S.tab === "settings") loadSystem();
       if (st.selfupdate && st.selfupdate.running && !S.updating) showUpdateOverlay();
       if (S.tab === "settings") renderUpdate(st.update);
@@ -122,16 +135,21 @@
 
   function renderHeader() {
     const st = S.status; if (!st) return;
-    const e = st.engine;
+    const list = engList();
+    const loading = list.filter(e => e.state === "loading"), ready = list.filter(e => e.state === "ready");
+    const errs = list.filter(e => e.state === "error");
     const dot = $("#statusDot");
-    dot.className = "dot " + (e.state === "idle" ? "" : e.state);
+    dot.className = "dot " + (loading.length ? "loading" : ready.length ? "ready" : errs.length ? "error" : "");
+    const one = (e) => e.state === "loading" ? `${e.model_name} · lädt ${loadText(e, true)}`
+      : e.state === "error" ? `${e.model_name || "Modell"} · ${e.device || ""} · Fehler`
+        : `${e.model_name} · ${e.device}${e.ssd ? " · SSD-Modus" : ""} · ${STATE_TXT[e.state] || e.state}`;
     let txt;
-    if (!e.model_name) txt = "Kein Modell geladen";
-    else txt = `${e.model_name} · ${e.device}${e.ssd ? " · SSD-Modus" : ""} · ${STATE_TXT[e.state] || e.state}`;
-    if (e.state === "loading") txt = `${e.model_name} · lädt ${loadText(e, true)}`;
-    if (e.state === "error") txt = `${e.model_name || "Modell"} · ${e.device || ""} · Fehler`;
+    if (!list.length) txt = "Kein Modell geladen";
+    else if (list.length === 1) txt = one(list[0]);
+    else if (loading.length) txt = one(loading[loading.length - 1]) + (ready.length ? ` · ${ready.length} weitere geladen` : "");
+    else txt = `${ready.length} Modelle geladen: ${ready.map(e => e.model_name).join(", ")}`;
     $("#statusText").textContent = txt;
-    $("#statusPill").title = e.state === "error" ? (e.error || "") : txt;
+    $("#statusPill").title = list.length ? list.map(e => one(e) + (e.state === "error" && e.error ? "\n  " + e.error : "")).join("\n") : txt;
     const r = st.ram;
     const pct = r.used / r.total * 100;
     const f = $("#ramFill");
@@ -162,10 +180,10 @@
     return { pct, eta };
   }
   function renderLoadBox() {
-    const e = S.status && S.status.engine;
     $$(".card .load-slot").forEach(slot => {
       const card = slot.closest(".card");
-      if (!e || e.state !== "loading" || card.dataset.id !== e.model_id) { slot.innerHTML = ""; return; }
+      const e = engOf(card.dataset.id);
+      if (!e || e.state !== "loading") { slot.innerHTML = ""; return; }
       const t = loadText(e, false);
       slot.innerHTML = `<div class="load-box">
         <div class="progress"><div style="width:${((e.progress || 0) * 100).toFixed(1)}%"></div></div>
@@ -298,15 +316,15 @@
 
     // Offene Eingaben nicht zerstören: nur neu rendern, wenn kein Element fokussiert ist
     if (!force && list.contains(document.activeElement) && ["SELECT", "INPUT"].includes(document.activeElement.tagName)) return;
-    const st = S.status ? S.status.engine : {};
     list.innerHTML = "";
-    for (const m of models) list.appendChild(modelCard(m, st, d.availability[m.format]));
+    for (const m of models) list.appendChild(modelCard(m, engOf(m.id) || {}, d.availability[m.format]));
+    $("#unloadAllBtn").classList.toggle("hidden", engList().length < 2);
     if (all.length && !models.length) list.innerHTML = `<div class="empty small"><p>Kein Modell passt zu Suche/Filter.</p></div>`;
   }
 
   function modelCard(m, st, avail) {
     const prefs = modelPrefs(m.id);
-    const isCur = st.model_id === m.id;
+    const isCur = st.model_id === m.id;  // st = Engine dieses Modells (falls geladen)
     const state = isCur ? st.state : null;
     const card = document.createElement("div");
     card.className = "card" + (state === "ready" ? " loaded" : state === "loading" ? " loading" : "");
@@ -468,7 +486,8 @@
     $(".load", card).addEventListener("click", async () => {
       const dev = devSel.value;
       const p = modelPrefs(m.id), ssd = ssdOn(), est = ssd ? ssdEstimate() : null;
-      if (!ssd && m.ram_light.level === "red" && !confirmBox("Das Modell passt wahrscheinlich nicht in den freien Arbeitsspeicher." + (m.format === "gguf" ? "\n\nTipp: Den SSD-Modus einschalten." : "") + "\n\nTrotzdem laden?")) return;
+      const others = engList().filter(x => x.model_id !== m.id && x.state !== "error");
+      if (!ssd && m.ram_light.level === "red" && !confirmBox("Das Modell passt wahrscheinlich nicht in den freien Arbeitsspeicher." + (others.length ? `\n\nTipp: Ein anderes geladenes Modell entladen (${others.map(x => x.model_name).join(", ")}).` : "") + (m.format === "gguf" ? "\n\nTipp: Den SSD-Modus einschalten." : "") + "\n\nTrotzdem laden?")) return;
       if (ssd && est && !est.possible && !confirmBox("Selbst für den SSD-Modus ist gerade sehr wenig RAM frei. Andere Programme schliessen oder einen kleineren Kontext wählen.\n\nTrotzdem versuchen?")) return;
       if (ssd && est && est.speed === "crawl" && !confirmBox(`Geschätzt nur ca. ${est.tps.toString().replace(".", ",")} Tokens/s – eine Antwort kann viele Minuten dauern.\n\nTrotzdem laden?`)) return;
       const body = { id: m.id, device: dev, ctx: +ctxSel.value, mmproj: m.mmproj ? p.mmproj !== false : false };
@@ -476,12 +495,12 @@
       if (ssd) body.ssd = { enabled: true, kv_quant: p.ssd_kv !== false, small_batch: p.ssd_batch !== false, warmup: !!p.ssd_warmup, cpu_moe: p.ssd_cpumoe !== false, threads: +p.ssd_threads || 0 };
       try {
         await api("/api/models/load", { body });
-        toast(`Lade ${m.name} auf ${dev}${ssd ? " im SSD-Modus" : ""} …`);
+        toast(`Lade ${m.name} auf ${dev}${ssd ? " im SSD-Modus" : ""}${others.length ? " (zusätzlich zu " + others.length + " geladenen)" : ""} …`);
         await pollStatus(); loadModels();
       } catch (e) { toast(e.message, "error"); }
     });
     $(".unload", card).addEventListener("click", async () => {
-      try { await api("/api/models/unload", { body: {} }); await pollStatus(); loadModels(); } catch (e) { toast(e.message, "error"); }
+      try { await api("/api/models/unload", { body: { id: m.id } }); await pollStatus(); loadModels(); } catch (e) { toast(e.message, "error"); }
     });
     $(".del", card).addEventListener("click", async () => {
       if (!confirmBox(`Modell „${m.name}“ (${fmtBytes(m.size)}) wirklich von der Festplatte löschen?`)) return;
@@ -496,6 +515,10 @@
     return card;
   }
   $("#refreshModelsBtn").addEventListener("click", loadModels);
+  $("#unloadAllBtn").addEventListener("click", async () => {
+    if (!confirmBox(`Alle ${engList().length} geladenen Modelle entladen?`)) return;
+    try { await api("/api/models/unload", { body: {} }); await pollStatus(); loadModels(); } catch (e) { toast(e.message, "error"); }
+  });
 
   // Gemessene Geschwindigkeit pro Gerät (Durchschnitt aller Antworten, wird mit jeder Antwort genauer)
   const DEV_LABEL = (k) => k.replace("+SSD", " (SSD-Modus)");
@@ -918,14 +941,42 @@
     updateChatAvailability();
   }
 
+  // Welches geladene Modell antwortet in diesem Chat? Pro Chat gemerkt (c.model_id), sonst das zuletzt
+  // gewählte bzw. zuletzt benutzte geladene Modell.
+  function chatEngine() {
+    const ready = readyEngines();
+    if (!ready.length) return null;
+    const c = currentChat();
+    const pick = [c && c.model_id, LS.get("chatModel", null)].find(id => id && ready.some(e => e.model_id === id));
+    return pick ? engOf(pick) : ready.slice().sort((a, b) => (b.last_used || 0) - (a.last_used || 0))[0];
+  }
+  function renderModelPicker() {
+    const sel = $("#chatModel"), cur = chatEngine(), list = engList().filter(e => e.state !== "error");
+    const html = list.length ? list.map(e => `<option value="${esc(e.model_id)}" ${e.state !== "ready" ? "disabled" : ""}>${esc(e.model_name)} · ${esc(e.device)}${e.state === "loading" ? " (lädt …)" : ""}</option>`).join("")
+      : `<option value="">Kein Modell geladen</option>`;
+    if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
+    sel.value = cur ? cur.model_id : (list[0] ? "" : "");
+    sel.disabled = !cur;
+    sel.title = cur ? `Antwortet: ${cur.model_name} auf ${cur.device}` : "Kein Modell geladen";
+  }
+  $("#chatModel").addEventListener("change", () => {
+    const id = $("#chatModel").value; if (!id) return;
+    LS.set("chatModel", id);
+    const c = currentChat(); if (c) { c.model_id = id; saveChats(); }
+    updateChatAvailability();
+  });
+
   function updateChatAvailability() {
-    const e = S.status ? S.status.engine : null;
-    const ready = e && e.state === "ready";
+    renderModelPicker();
+    const e = chatEngine();
+    const ready = !!e;
+    const anyLoading = engList().some(x => x.state === "loading");
     $("#noModelHint").classList.toggle("hidden", !!ready || !S.status);
-    if (e && e.state === "loading") { $("#noModelHint").classList.remove("hidden"); $("#noModelHint").innerHTML = '<span class="spinner"></span> Modell wird geladen …'; }
+    if (!ready && anyLoading) { $("#noModelHint").classList.remove("hidden"); $("#noModelHint").innerHTML = '<span class="spinner"></span> Modell wird geladen …'; }
     else $("#noModelHint").innerHTML = 'Kein Modell geladen. Bitte zuerst unter <a href="#models">Meine Modelle</a> ein Modell laden.';
     $("#attachBtn").classList.toggle("hidden", !(ready && e.vision));
     if (!(ready && e.vision)) clearAttachment();
+    updateThinkHint();
   }
 
   // Einstellungen des Chats
@@ -936,7 +987,7 @@
   $("#thinkLevel").value = chatSettings.thinking || "auto";
   $("#thinkLevel").addEventListener("change", () => { chatSettings.thinking = $("#thinkLevel").value; LS.set("chatSettings", chatSettings); updateThinkHint(); });
   function updateThinkHint() {
-    const e = S.status && S.status.engine, r = e && e.state === "ready" ? e.reasoning : null, lvl = $("#thinkLevel").value;
+    const e = chatEngine(), r = e ? e.reasoning : null, lvl = $("#thinkLevel").value;
     let h = "";
     if (r && !r.thinks) h = "Dieses Modell denkt nicht nach – Einstellung ohne Wirkung.";
     else if (r && lvl === "off") h = "Antwortet direkt, ohne Nachdenken (schneller).";
@@ -978,7 +1029,7 @@
   }
 
   async function stopGeneration() {
-    try { await api("/api/chat/stop", { body: {} }); } catch (e) { /* egal */ }
+    try { await api("/api/chat/stop", { body: S.curJob ? { job_id: S.curJob } : {} }); } catch (e) { /* egal */ }
     // Falls der Server nicht antwortet: nach 4 s lokal beenden
     const ab = S.abort;
     setTimeout(() => { if (S.abort === ab && ab) { S.userStopped = true; ab.abort(); } }, 4000);
@@ -988,9 +1039,10 @@
     if (S.generating) return;
     const text = input.value.trim();
     if (!text && !S.attachment) return;
-    const e = S.status && S.status.engine;
-    if (!e || e.state !== "ready") { toast(e && e.state === "loading" ? "Das Modell wird noch geladen – bitte kurz warten." : "Kein Modell geladen. Bitte zuerst unter „Meine Modelle“ ein Modell laden.", "error"); return; }
+    const e = chatEngine();
+    if (!e) { toast(engList().some(x => x.state === "loading") ? "Das Modell wird noch geladen – bitte kurz warten." : "Kein Modell geladen. Bitte zuerst unter „Meine Modelle“ ein Modell laden.", "error"); return; }
     let c = currentChat() || newChat();
+    c.model_id = e.model_id;
     const userMsg = { role: "user", content: text };
     if (S.attachment) userMsg.image = S.attachment;
     c.messages.push(userMsg);
@@ -1011,7 +1063,7 @@
     }
     c.messages.push(asst);
     saveChats(); renderChatList(); renderMessages();
-    const body = JSON.stringify({ job_id: jobId, chat_id: c.id, messages: apiMsgs, temperature: chatSettings.temperature, max_tokens: chatSettings.max_tokens, thinking: chatSettings.thinking || "auto" });
+    const body = JSON.stringify({ job_id: jobId, chat_id: c.id, model_id: e.model_id, messages: apiMsgs, temperature: chatSettings.temperature, max_tokens: chatSettings.max_tokens, thinking: chatSettings.thinking || "auto" });
     await followJob(c, asst, (signal) => fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body }));
   }
 
@@ -1021,6 +1073,7 @@
   async function followJob(c, asst, firstRequest) {
     const box = $("#messages");
     let lastRender = 0, lastSave = 0, received = 0, finished = false, warned = false, tries = 0;
+    S.curJob = asst.job || null;
     setGenerating(true);
     S.userStopped = false;
 
@@ -1140,8 +1193,7 @@
   $("#redetectBtn").addEventListener("click", async () => { await api("/api/devices/redetect", { body: {} }); toast("Geräte werden neu erkannt …"); setTimeout(loadSystem, 800); setTimeout(loadSystem, 6000); });
 
   $("#updateEnginesBtn").addEventListener("click", async () => {
-    const e = S.status && S.status.engine;
-    if (e && e.state !== "idle" && !confirmBox("Das geladene Modell wird dafür entladen. Fortfahren?")) return;
+    if (engList().length && !confirmBox("Die geladenen Modelle werden dafür entladen. Fortfahren?")) return;
     try { await api("/api/engines/update", { body: {} }); toast("Engine-Update gestartet …"); pollStatus(); }
     catch (err) { toast(err.message, "error"); }
   });
@@ -1231,10 +1283,9 @@
     openModal(asked ? "Neue LocalAI-Version verfügbar" : "LocalAI aktualisieren", '<span class="spinner"></span> Suche nach der neuesten Version …');
     const u = asked ? pre : await checkUpdate(true);
     if (!u) { $("#modalBody").innerHTML = '<div class="note err">Keine Verbindung zum LocalAI-Server.</div>'; return; }
-    const e = S.status && S.status.engine;
     const busy = [];
     if (S.generating) busy.push("Eine laufende Chat-Antwort wird abgebrochen.");
-    if (e && e.state !== "idle") busy.push("Das geladene Modell wird entladen (danach einfach neu laden).");
+    if (engList().length) busy.push(engList().length > 1 ? "Die geladenen Modelle werden entladen (danach einfach neu laden)." : "Das geladene Modell wird entladen (danach einfach neu laden).");
     if (S.status && S.status.downloads_active) busy.push("Laufende Downloads werden unterbrochen und laufen nach dem Neustart automatisch weiter.");
     let html = `<div class="kv"><div class="k">Installiert</div><div class="v">${fmtVersion(u.current)}</div>
       <div class="k">Neueste</div><div class="v">${u.latest ? fmtVersion(u.latest) : "–"}</div></div>`;
@@ -1324,6 +1375,6 @@
   setInterval(pollStatus, 1500);
   setTimeout(askUpdateOnStart, 1500);
   setInterval(() => { if (S.tab === "settings" && $("#logAuto").checked && !S.stopped) loadLogs(); }, 2000);
-  setInterval(() => { if (S.tab === "models" && !S.stopped && !(S.status && S.status.engine.state === "loading")) loadModels(); }, 15000);
-  setInterval(() => { if (S.tab === "models" && S.status && S.status.engine.state === "loading") renderHeader(); }, 1000);
+  setInterval(() => { if (S.tab === "models" && !S.stopped && !engList().some(e => e.state === "loading")) loadModels(); }, 15000);
+  setInterval(() => { if (S.tab === "models" && engList().some(e => e.state === "loading")) renderHeader(); }, 1000);
 })();

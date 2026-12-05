@@ -104,7 +104,7 @@ def health() -> dict[str, Any]:
 @app.get("/api/status")
 def status() -> dict[str, Any]:
     manager.check_alive()
-    return {"engine": manager.status(), "ram": devices.ram(), "downloads_active": hf.downloads.active_count(),
+    return {"engines": manager.status_list(), "engine": manager.primary_status(), "ram": devices.ram(), "downloads_active": hf.downloads.active_count(),
             "update": {k: v for k, v in UPDATE.items() if k != "proc"}, "devices_detected": devices.snapshot()["detected"],
             "selfupdate": selfupdate.STATE, "util": monitor.snapshot(), "ram_reserve": config.ram_reserve()}
 
@@ -125,20 +125,22 @@ def redetect() -> dict[str, Any]:
 # --------------------------------------------------------------------------- Modelle
 @app.get("/api/models")
 def list_models() -> dict[str, Any]:
-    st = manager.status()
+    sts = {s["model_id"]: s for s in manager.status_list()}
     ram = devices.ram()
-    avail = ram["available"] + (st.get("rss") or 0)
+    avail = ram["available"]  # weitere Modelle kommen ZUSÄTZLICH zu den schon geladenen dazu
     items = models.scan()
     for m in items:
+        st = sts.get(m["id"]) or {}
+        avail_m = avail + (st.get("rss") or 0)  # dieses Modell selbst neu laden: sein Speicher wird frei
         ctx = 4096 if m["format"] == "openvino" else 8192
         need = models.ram_need(m["size"] + (m.get("mmproj_size") or 0), ctx, m["format"])
         m["ram_need"] = need
-        m["ram_light"] = models.ram_light(need, avail)
+        m["ram_light"] = models.ram_light(need, avail_m)
         if m["format"] == "gguf":
             moe = models.moe_fraction(m.get("experts"), m.get("experts_used"), m["name"])
             m["moe"] = moe is not None
-            m["ssd"] = {c: models.ssd_estimate(m["size"], c, avail, moe) for c in (2048, 4096, 8192, 16384, 32768)}
-        m["loaded"] = st["model_id"] == m["id"] and st["state"] in ("loading", "ready")
+            m["ssd"] = {c: models.ssd_estimate(m["size"], c, avail_m, moe) for c in (2048, 4096, 8192, 16384, 32768)}
+        m["loaded"] = st.get("state") in ("loading", "ready")
         m["stats"] = stats.summary(m["id"])
     return {"models": items, "availability": devices.device_availability(), "ram": ram,
             "ram_available_for_model": avail, "unsupported": models.unsupported_ov_folders(),
@@ -164,9 +166,9 @@ def load_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     ngl = payload.get("ngl")
     ngl = None if ngl in (None, "", "all") else int(ngl)
     ssd = _ssd_options(payload.get("ssd"), m)
-    manager.load(m, device, ctx, ngl, bool(payload.get("mmproj", True)), ssd)
+    eng = manager.load(m, device, ctx, ngl, bool(payload.get("mmproj", True)), ssd)
     stats.touch(m["id"])
-    return {"ok": True, "engine": manager.status()}
+    return {"ok": True, "engine": eng.status()}
 
 
 def default_device(fmt: str) -> str:
@@ -201,8 +203,9 @@ def reset_model_stats(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
 
 
 @app.post("/api/models/unload")
-def unload_model() -> dict[str, Any]:
-    manager.unload()
+def unload_model(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Ein Modell entladen ({"id": ...}) - ohne ID alle."""
+    manager.unload(str(payload.get("id") or "") or None)
     return {"ok": True}
 
 
@@ -211,8 +214,8 @@ def delete_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     m = models.get(str(payload.get("id", "")))
     if not m:
         raise HTTPException(404, "Modell nicht gefunden.")
-    if manager.state.get("model_id") == m["id"]:
-        manager.unload()
+    if manager.get(m["id"]):
+        manager.unload(m["id"])
         time.sleep(0.5)
     try:
         models.delete(m)
@@ -239,8 +242,7 @@ def hf_search(q: str = "", kind: str = "gguf", sort: str = "downloads", type: st
     filters = {"type": type, "pmin": num(pmin), "pmax": num(pmax), "arch": arch, "fit": fit, "author": author,
                "trusted": trusted, "license": license, "ungated": ungated, "days": max(0, days),
                "min_dl": max(0, min_dl), "min_ctx": max(0, min_ctx), "npu": npu}
-    st = manager.status()
-    avail = devices.ram()["available"] + (st.get("rss") or 0)
+    avail = devices.ram()["available"]
     res = hf.search(q, "gguf" if kind == "gguf" else "openvino", sort, filters, cursor or None, avail)
     res["ram_available"] = avail
     return res
@@ -254,8 +256,7 @@ def hf_filter_options() -> dict[str, Any]:
 @app.get("/api/hf/files")
 def hf_files(repo: str, kind: str = "gguf") -> dict[str, Any]:
     res = hf.repo_files(repo, "gguf" if kind == "gguf" else "openvino")
-    st = manager.status()
-    avail = devices.ram()["available"] + (st.get("rss") or 0)
+    avail = devices.ram()["available"]
     for e in res["entries"]:
         need = models.ram_need(e["size"], 4096 if kind == "openvino" else 8192, kind)
         e["ram_need"] = need
@@ -487,12 +488,19 @@ def _stream(job: ChatJob, start: int) -> StreamingResponse:
 
 @app.post("/api/chat")
 async def chat(payload: dict[str, Any] = Body(...)) -> Any:
-    base = manager.base_url()
+    want = str(payload.get("model_id") or "") or None
+    eng = manager.get(want)
+    base = eng.base_url() if eng else None
     if not base:
-        st = manager.state["state"]
-        msg = "Das Modell wird noch geladen - bitte kurz warten." if st == "loading" else \
-            "Kein Modell geladen. Bitte unter \"Meine Modelle\" ein Modell laden."
+        st = eng.state["state"] if eng else "idle"
+        if st == "loading":
+            msg = "Das Modell wird noch geladen - bitte kurz warten."
+        elif want:
+            msg = "Das gewählte Modell ist nicht (mehr) geladen. Bitte im Chat ein geladenes Modell wählen."
+        else:
+            msg = "Kein Modell geladen. Bitte unter \"Meine Modelle\" ein Modell laden."
         raise HTTPException(409, msg)
+    eng.last_used = time.time()
     messages = payload.get("messages") or []
     body: dict[str, Any] = {"messages": messages, "stream": True,
                             "stream_options": {"include_usage": True}}
@@ -500,18 +508,19 @@ async def chat(payload: dict[str, Any] = Body(...)) -> Any:
         body["temperature"] = float(payload["temperature"])
     if payload.get("max_tokens"):
         body["max_tokens"] = int(payload["max_tokens"])
-    body.update(thinking_params(str(payload.get("thinking") or "auto"), manager.state))
+    body.update(thinking_params(str(payload.get("thinking") or "auto"), eng.state))
     jid = str(payload.get("job_id") or "")
     if not JOB_ID_RE.match(jid):
         jid = uuid.uuid4().hex[:16]
     if jid in CHAT_JOBS:  # doppelt gesendet (z. B. nach Verbindungsabbruch): einfach anhängen
         return _stream(CHAT_JOBS[jid], 0)
     _prune_chat_jobs()
-    ms = manager.state
+    ms = eng.state
     job = ChatJob(jid, str(payload.get("chat_id") or ""),
-                  {"id": ms.get("model_id"), "device": ms.get("device"), "ssd": bool(ms.get("ssd"))})
+                  {"id": ms.get("model_id"), "device": ms.get("device"), "ssd": bool(ms.get("ssd")),
+                   "name": ms.get("model_name"), "base": base, "format": ms.get("format")})
     CHAT_JOBS[jid] = job
-    job.task = asyncio.create_task(_produce(job, base, body, manager.state["format"]))
+    job.task = asyncio.create_task(_produce(job, base, body, ms["format"]))
     return _stream(job, 0)
 
 
@@ -583,16 +592,21 @@ def _friendly_chat_error(msg: str) -> str:
 
 
 @app.post("/api/chat/stop")
-async def chat_stop() -> dict[str, Any]:
-    for ev in list(ACTIVE_CHATS):
-        ev.set()
-    base = manager.base_url()
-    if base and manager.state["format"] == "openvino":
-        try:
-            async with httpx.AsyncClient(timeout=3, trust_env=False) as c:
-                await c.post(base + "/v1/cancel")
-        except httpx.HTTPError:
-            pass
+async def chat_stop(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Eine Antwort stoppen ({"job_id": ...}) - ohne ID alle laufenden."""
+    jid = str(payload.get("job_id") or "")
+    jobs = [CHAT_JOBS[jid]] if jid in CHAT_JOBS else [] if jid else [j for j in CHAT_JOBS.values() if not j.done]
+    if not jid:
+        for ev in list(ACTIVE_CHATS):
+            ev.set()
+    for job in jobs:
+        job.stop_ev.set()
+        if job.model.get("format") == "openvino" and job.model.get("base") and not job.done:
+            try:
+                async with httpx.AsyncClient(timeout=3, trust_env=False) as c:
+                    await c.post(job.model["base"] + "/v1/cancel")
+            except httpx.HTTPError:
+                pass
     return {"ok": True}
 
 
@@ -621,8 +635,8 @@ def set_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
 
 @app.post("/api/cache/clear")
 def clear_cache() -> dict[str, Any]:
-    if manager.state["format"] == "openvino" and manager.state["state"] in ("loading", "ready"):
-        raise HTTPException(409, "Bitte zuerst das OpenVINO-Modell entladen.")
+    if any(e.state["format"] == "openvino" and e.state["state"] in ("loading", "ready") for e in manager.list()):
+        raise HTTPException(409, "Bitte zuerst alle OpenVINO-Modelle entladen.")
     size = sum(f.stat().st_size for f in OV_CACHE_DIR.rglob("*") if f.is_file()) if OV_CACHE_DIR.exists() else 0
     shutil.rmtree(OV_CACHE_DIR, ignore_errors=True)
     OV_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -640,7 +654,17 @@ def get_logs(source: str = "server", lines: int = 200) -> dict[str, Any]:
     path = LOG_SOURCES.get(source)
     if not path:
         raise HTTPException(404, "Unbekannte Log-Quelle")
-    return {"source": source, "path": str(path), "lines": runner.tail(path, max(10, min(lines, 2000)))}
+    n = max(10, min(lines, 2000))
+    engs = manager.list() if source == "engine" else []
+    if len(engs) > 1:  # mehrere Modelle geladen: jedes hat sein eigenes Log
+        out: list[str] = []
+        for e in engs:
+            out += [f"===== {e.state.get('model_name')} ({e.state.get('device')}) - {e.log_path.name} =====",
+                    *runner.tail(e.log_path, max(10, n // len(engs))), ""]
+        return {"source": source, "path": str(LOGS_DIR), "lines": out}
+    if len(engs) == 1:
+        path = engs[0].log_path
+    return {"source": source, "path": str(path), "lines": runner.tail(path, n)}
 
 
 # --------------------------------------------------------------------------- Diagnose
@@ -668,9 +692,9 @@ def _update_worker(parts: list[str]) -> None:
     try:
         UPDATE_LOG.write_text("", encoding="utf-8")
         _ulog("Engine-Update gestartet: " + ", ".join(parts))
-        if manager.state["state"] != "idle":
-            UPDATE["step"] = "Modell entladen"
-            _ulog("Entlade aktuelles Modell ...")
+        if manager.list():
+            UPDATE["step"] = "Modelle entladen"
+            _ulog("Entlade geladene Modelle ...")
             manager.unload()
             time.sleep(1.0)
         if "llamacpp" in parts:

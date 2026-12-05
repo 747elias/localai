@@ -40,6 +40,7 @@
       <h2>Meine Modelle</h2>
       <div class="row gap">
         <span class="muted" id="modelsSummary"></span>
+        <button class="btn hidden" id="unloadAllBtn" title="Alle geladenen Modelle entladen (RAM freigeben)">Alle entladen</button>
         <button class="btn" id="refreshModelsBtn">Aktualisieren</button>
       </div>
     </div>
@@ -178,6 +179,8 @@
       <div class="chat-main">
         <div class="chat-toolbar">
           <div class="chat-title" id="chatTitle">Chat</div>
+          <label class="think-sel model-sel" title="Mit welchem geladenen Modell du in diesem Chat sprichst">🤖 Modell
+            <select id="chatModel"><option value="">Kein Modell geladen</option></select></label>
           <label class="think-sel" title="Wie viel das Modell vor der Antwort nachdenkt (nur bei Modellen, die denken können)">🧠 Denken
             <select id="thinkLevel">
               <option value="auto">Automatisch</option>
