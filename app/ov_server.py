@@ -83,6 +83,18 @@ def health() -> JSONResponse:
     return JSONResponse({"status": "loading"}, status_code=503)
 
 
+@app.get("/props")
+def props() -> dict[str, Any]:
+    """Chat-Vorlage (damit der Webserver erkennt, ob/wie das Modell "denkt")."""
+    tpl = ""
+    try:
+        if STATE["pipe"] is not None:
+            tpl = STATE["pipe"].get_tokenizer().chat_template or ""
+    except Exception:  # noqa: BLE001
+        pass
+    return {"chat_template": tpl, "chat_template_caps": {}}
+
+
 @app.get("/v1/models")
 def list_models() -> dict[str, Any]:
     return {"object": "list", "data": [{"id": STATE["name"], "object": "model", "owned_by": "local",
@@ -133,13 +145,58 @@ def _worker(messages: list[dict[str, str]], body: dict[str, Any], q: "queue.Queu
             pipe = STATE["pipe"]
             cfg = _make_config(pipe, body)
             history = ov_genai.ChatHistory(messages)
+            extra = body.get("chat_template_kwargs") or {}
+            if isinstance(extra, dict) and extra:
+                history.set_extra_context(extra)
+            # Denk-Budget: nach so vielen Tokens im <think>-Block wird das Nachdenken beendet
+            budget = int(body.get("thinking_budget_tokens") or -1)
+            tok = pipe.get_tokenizer()
+            prompt_text = ""
+            if budget >= 0:
+                try:
+                    prompt_text = tok.apply_chat_template(history, True, extra_context=extra or None)
+                except Exception:  # noqa: BLE001
+                    budget = -1
+            opened_in_prompt = prompt_text.rstrip().endswith("<think>")
+            out: list[str] = []
+            think = {"open": opened_in_prompt, "closed": False, "n": 0, "hit": False}
 
-            def streamer(sub: str) -> Any:
+            def emit(sub: str) -> Any:
                 if sub:
                     q.put(("delta", sub))
-                return ov_genai.StreamingStatus.CANCEL if cancel_ev.is_set() else ov_genai.StreamingStatus.RUNNING
+                if cancel_ev.is_set():
+                    return ov_genai.StreamingStatus.CANCEL
+                return ov_genai.StreamingStatus.RUNNING
+
+            def streamer(sub: str) -> Any:
+                status = emit(sub)
+                if not sub or budget < 0 or think["closed"]:
+                    return status
+                out.append(sub)
+                if not think["open"]:
+                    if "<think>" in "".join(out[-8:]):
+                        think["open"] = True
+                    elif len(out) > 20:
+                        think["closed"] = True  # Modell denkt nicht -> nichts begrenzen
+                    return status
+                if "</think>" in "".join(out[-8:]):
+                    think["closed"] = True
+                    return status
+                think["n"] += 1
+                if think["n"] > budget and status == ov_genai.StreamingStatus.RUNNING:
+                    think["hit"] = True
+                    return ov_genai.StreamingStatus.STOP
+                return status
 
             res = pipe.generate(history, cfg, streamer)
+            if think["hit"] and not cancel_ev.is_set():
+                # Nachdenken beenden und die eigentliche Antwort erzeugen lassen
+                close = "\n\n" + str(body.get("reasoning_budget_message") or "Genug überlegt.") + "\n</think>\n\n"
+                q.put(("delta", close))
+                cfg2 = _make_config(pipe, body)
+                cfg2.max_new_tokens = max(16, cfg.max_new_tokens - len(out))
+                cfg2.apply_chat_template = False
+                res = pipe.generate(prompt_text + "".join(out) + close, cfg2, emit)
             usage: dict[str, Any] = {}
             try:
                 pm = res.perf_metrics

@@ -1,6 +1,7 @@
 """Engine-Manager: genau EIN Modell gleichzeitig (llama-server oder ov_server)."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -14,7 +15,7 @@ from typing import Any
 import httpx
 import psutil
 
-from . import devices, engines, proc
+from . import config, devices, engines, proc, stats
 from .paths import IS_WINDOWS, ENGINE_PORT_START, HF_HOME_DIR, LOGS_DIR, OV_CACHE_DIR, ROOT, python_exe
 
 log = logging.getLogger("localai.runner")
@@ -119,7 +120,9 @@ class EngineManager:
     def _idle() -> dict[str, Any]:
         return {"state": "idle", "model_id": None, "model_name": None, "format": None, "device": None,
                 "ctx": None, "ngl": None, "port": None, "pid": None, "error": None, "error_detail": None,
-                "started_at": None, "ready_at": None, "vision": False, "engine": None, "ssd": None}
+                "started_at": None, "ready_at": None, "vision": False, "engine": None, "ssd": None,
+                "progress": None, "stage": "", "eta": None, "eta_note": "", "reasoning": None,
+                "size": 0, "stopped_by_watchdog": False}
 
     # ------------------------------------------------------------------ public
     def status(self) -> dict[str, Any]:
@@ -136,7 +139,62 @@ class EngineManager:
             except psutil.Error:
                 pass
         st["rss"] = rss
+        if st["state"] == "loading":
+            st.update(self._eta())
+        for k in ("_w_first", "_w_done", "_p"):
+            st.pop(k, None)
         return st
+
+    # ------------------------------------------------------------------ Restzeit beim Laden
+    def _load_key(self) -> str:
+        s = self.state
+        return stats.device_key(s.get("device") or "", bool(s.get("ssd")))
+
+    def _guess_total(self) -> float:
+        """Ladezeit ohne frühere Messung grob schätzen (Sekunden)."""
+        s, gb = self.state, (self.state.get("size") or 0) / (1024 ** 3)
+        dev = (s.get("device") or "CPU").upper()
+        if s.get("format") == "gguf":
+            return 3 + gb / (0.8 if dev == "GPU" else 1.2)
+        if dev.startswith("NPU"):
+            return 15 + gb * 25      # erstes Kompilieren für die NPU dauert lange (danach Cache)
+        if dev.startswith("GPU"):
+            return 10 + gb * 12
+        return 4 + gb * 2.5
+
+    def _eta(self) -> dict[str, Any]:
+        s = self.state
+        now = time.time()
+        el = now - (s.get("started_at") or now)
+        hist = stats.load_time(s.get("model_id") or "", self._load_key())
+        total = float(hist["total"]) if hist and hist.get("total") else self._guess_total()
+        source = "letztes Laden" if hist else "geschätzt"
+        p = s.get("_p")
+        if p is not None:
+            w_hist = hist.get("weights") if hist else None
+            tail = max(1.0, total - w_hist) if w_hist else max(2.0, total * 0.12)
+            w_share = min(0.97, max(0.3, (w_hist / total) if w_hist and total else 0.85))
+            if p < 1:
+                w_el = now - (s.get("_w_first") or now)
+                if p >= 0.03 and w_el >= 0.5:
+                    rem_w = w_el * (1 - p) / p
+                    source = "Ladefortschritt"
+                else:
+                    rem_w = max(0.0, (w_hist or total * w_share) - el)
+                eta = rem_w + tail
+                prog = p * w_share
+            else:
+                t_el = now - (s.get("_w_done") or now)
+                eta = tail - t_el
+                prog = w_share + (1 - w_share) * min(0.95, t_el / tail if tail else 1)
+        else:
+            eta = total - el
+            prog = min(0.95, el / total) if total else None
+        note = ""
+        if eta < 0:
+            eta, note = None, "dauert länger als erwartet"
+        return {"eta": round(eta, 1) if eta is not None else None, "progress": prog, "eta_note": note,
+                "eta_source": source, "elapsed": round(el, 1)}
 
     def base_url(self) -> str | None:
         if self.state["state"] == "ready" and self.state["port"]:
@@ -152,7 +210,8 @@ class EngineManager:
             self.state = self._idle()
             self.state.update({"state": "loading", "model_id": model["id"], "model_name": model["name"],
                                "format": model["format"], "device": device, "ctx": ctx,
-                               "ngl": ngl, "started_at": time.time(), "ssd": ssd})
+                               "ngl": ngl, "started_at": time.time(), "ssd": ssd,
+                               "size": int(model.get("size") or 0), "stage": "Engine starten"})
         threading.Thread(target=self._load_worker, args=(gen, model, device, ctx, ngl, use_mmproj, ssd),
                          daemon=True, name="engine-load").start()
 
@@ -239,6 +298,13 @@ class EngineManager:
             self.state.update({"port": port, "pid": p.pid,
                                "engine": "llama.cpp" if model["format"] == "gguf" else "OpenVINO GenAI",
                                "vision": bool(model["format"] == "gguf" and use_mmproj and model.get("mmproj"))})
+        if model["format"] == "gguf":
+            threading.Thread(target=self._follow_progress, args=(gen, port), daemon=True,
+                             name="load-progress").start()
+        else:
+            dev = device.upper()
+            self.state["stage"] = ("Modell für die NPU kompilieren (beim ersten Mal einige Minuten)" if dev.startswith("NPU")
+                                   else "Modell für die GPU kompilieren" if dev.startswith("GPU") else "Modell laden")
         url = f"http://127.0.0.1:{port}/health"
         deadline = time.time() + LOAD_TIMEOUT
         with httpx.Client(timeout=3, trust_env=False) as client:
@@ -260,7 +326,17 @@ class EngineManager:
                                 return
                             self.state["state"] = "ready"
                             self.state["ready_at"] = time.time()
-                        log.info("Modell bereit: %s auf %s (Port %s)", model["name"], device, port)
+                            self.state["stage"] = ""
+                            st0 = self.state["started_at"] or time.time()
+                            total = self.state["ready_at"] - st0
+                            wd = self.state.get("_w_done")
+                            key = self._load_key()
+                        log.info("Modell bereit: %s auf %s (Port %s) nach %.1f s", model["name"], device, port, total)
+                        try:
+                            stats.record_load(model["id"], key, total, (wd - st0) if wd else None)
+                        except Exception:  # noqa: BLE001
+                            log.exception("Ladezeit speichern")
+                        self._read_caps(gen, port)
                         return
                     if r.status_code == 500 and model["format"] == "openvino":
                         try:
@@ -274,6 +350,140 @@ class EngineManager:
                     pass
                 time.sleep(0.5)
         self._fail(gen, "Zeitüberschreitung beim Laden des Modells.", error_excerpt(tail(ENGINE_LOG)))
+
+    def _follow_progress(self, gen: int, port: int) -> None:
+        """llama-server meldet den Ladefortschritt über /models/sse (neuere Versionen)."""
+        url = f"http://127.0.0.1:{port}/models/sse"
+        names = {"text_model": "Modellgewichte laden", "mmproj_model": "Bildverständnis (mmproj) laden",
+                 "spec_model": "Zusatzmodell laden"}
+        while gen == self._gen and self.state["state"] == "loading":
+            try:
+                with httpx.Client(timeout=httpx.Timeout(5, read=60), trust_env=False) as c:
+                    with c.stream("GET", url) as r:
+                        if r.status_code == 404:
+                            return  # ältere llama.cpp-Version ohne Fortschrittsmeldung
+                        if r.status_code != 200:
+                            time.sleep(0.5)
+                            continue
+                        for line in r.iter_lines():
+                            if gen != self._gen or self.state["state"] != "loading":
+                                return
+                            if not line.startswith("data:"):
+                                continue
+                            try:
+                                d = (json.loads(line[5:]).get("data") or {})
+                            except ValueError:
+                                continue
+                            pr = d.get("progress")
+                            if d.get("status") == "loading" and isinstance(pr, dict):
+                                stages = pr.get("stages") or ["text_model"]
+                                cur = pr.get("current") or "text_model"
+                                i = stages.index(cur) if cur in stages else 0
+                                val = float(pr.get("value") or 0)
+                                frac = min(1.0, (i + val) / max(1, len(stages)))
+                                if self.state.get("_w_first") is None and val > 0:
+                                    self.state["_w_first"] = time.time()
+                                self.state["_p"] = frac
+                                if frac >= 1.0:
+                                    self.state.setdefault("_w_done", None)
+                                    if not self.state.get("_w_done"):
+                                        self.state["_w_done"] = time.time()
+                                    self.state["stage"] = "Kontext anlegen und aufwärmen"
+                                else:
+                                    self.state["stage"] = names.get(cur, "Modell laden")
+                            elif d.get("status") == "loaded":
+                                if not self.state.get("_w_done"):
+                                    self.state["_w_done"] = time.time()
+                                self.state["_p"] = 1.0
+                                return
+            except httpx.ConnectError:
+                time.sleep(0.3)  # Server lauscht noch nicht
+            except (httpx.HTTPError, ValueError):
+                time.sleep(0.5)
+
+    def _read_caps(self, gen: int, port: int) -> None:
+        """Was kann das Modell beim Denken (Thinking)? Aus der Chat-Vorlage (/props)."""
+        try:
+            r = httpx.get(f"http://127.0.0.1:{port}/props", timeout=5, trust_env=False)
+            d = r.json() if r.status_code == 200 else {}
+        except (httpx.HTTPError, ValueError):
+            d = {}
+        tpl = str(d.get("chat_template") or "")
+        caps = d.get("chat_template_caps") or {}
+        levels = [x for x in (caps.get("reasoning_effort_levels") or []) if x not in ("none", "off")]
+        low = tpl.lower()
+        if not levels and "reasoning_effort" in low:
+            levels = ["low", "medium", "high"]  # z. B. gpt-oss (OpenVINO liefert keine Vorlagen-Infos)
+        thinks = bool(levels) or any(k in low for k in ("<think>", "enable_thinking", "reasoning_content",
+                                                        "reasoning_effort", "thinking", "<|channel|>"))
+        toggle = bool(levels) or "enable_thinking" in low or "reasoning_effort" in low
+        with self._lock:
+            if gen == self._gen:
+                self.state["reasoning"] = {"thinks": thinks, "levels": levels, "toggle": toggle,
+                                           "budget": self.state.get("format") == "gguf" or toggle}
+
+    # ------------------------------------------------------------------ RAM-Wächter
+    def start_watchdog(self) -> None:
+        threading.Thread(target=self._watchdog, daemon=True, name="ram-watchdog").start()
+
+    def _engine_file_pages(self) -> int:
+        """Windows: eingeblendete Modelldatei-Seiten der Engine (vom System jederzeit freigebbar,
+        zählen aber nicht als "verfügbar"). Linux zählt sie schon in "available" mit."""
+        if not IS_WINDOWS or not self._proc:
+            return 0
+        total = 0
+        try:
+            p = psutil.Process(self._proc.pid)
+            for c in [p] + p.children(recursive=True):
+                try:
+                    mi = c.memory_info()
+                    total += max(0, int(mi.rss) - int(getattr(mi, "private", mi.rss) or 0))
+                except psutil.Error:
+                    pass
+        except psutil.Error:
+            pass
+        return total
+
+    def _watchdog(self) -> None:
+        """Hält immer die eingestellte RAM-Reserve frei (Standard 500 MB): fällt der freie RAM darunter,
+        wird das Laden abgebrochen bzw. das Modell gestoppt - bevor der Rechner hängt."""
+        low = 0
+        while True:
+            time.sleep(0.3)
+            try:
+                st = self.state.get("state")
+                reserve = config.ram_reserve()
+                if st not in ("loading", "ready") or self._proc is None or reserve <= 0:
+                    low = 0
+                    continue
+                avail = psutil.virtual_memory().available + self._engine_file_pages()
+                low = low + 1 if avail < reserve else 0
+                if low < 2:
+                    continue
+                low = 0
+                mb, res_mb = avail // (1024 * 1024), reserve // (1024 * 1024)
+                with self._lock:
+                    if self.state.get("state") not in ("loading", "ready"):
+                        continue
+                    was = self.state["state"]
+                    self._gen += 1
+                    self._stop_proc()
+                    if was == "loading":
+                        msg = (f"Laden abgebrochen: Es wären weniger als {res_mb} MB RAM frei geblieben "
+                               f"(nur noch {mb} MB). Kleinere Kontextgrösse, kleineres Modell oder den "
+                               "SSD-Modus wählen, bzw. andere Programme schliessen.")
+                    else:
+                        msg = (f"Modell gestoppt: Nur noch {mb} MB RAM frei (Mindestreserve {res_mb} MB). "
+                               "Andere Programme schliessen oder ein kleineres Modell / kleineren Kontext wählen.")
+                    log.warning("RAM-Wächter: %s", msg)
+                    self.state["state"] = "error"
+                    self.state["error"] = msg
+                    self.state["error_detail"] = ""
+                    self.state["pid"] = None
+                    self.state["stopped_by_watchdog"] = True
+            except Exception:  # noqa: BLE001
+                log.exception("RAM-Wächter")
+                time.sleep(2)
 
     def check_alive(self) -> None:
         """Abgestuerzte Engine erkennen (wird vom Status-Endpunkt aufgerufen)."""

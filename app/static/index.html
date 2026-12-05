@@ -14,10 +14,15 @@
     <span class="dot" id="statusDot"></span>
     <span id="statusText">Kein Modell geladen</span>
   </div>
-  <div class="ram" title="Arbeitsspeicher (belegt / gesamt)">
-    <span class="ram-label">RAM</span>
-    <div class="bar"><div class="fill" id="ramFill"></div></div>
-    <span id="ramText">–</span>
+  <div class="meters">
+    <div class="meter" id="mCpu" title="Prozessor-Auslastung"><span class="ram-label">CPU</span><div class="bar"><div class="fill"></div></div><span class="mv">–</span></div>
+    <div class="meter" id="mGpu" title="Grafik-Auslastung (Intel Arc)"><span class="ram-label">GPU</span><div class="bar"><div class="fill"></div></div><span class="mv">–</span></div>
+    <div class="meter" id="mNpu" title="NPU-Auslastung (Intel AI Boost)"><span class="ram-label">NPU</span><div class="bar"><div class="fill"></div></div><span class="mv">–</span></div>
+    <div class="ram" id="ramBox" title="Arbeitsspeicher (belegt / gesamt)">
+      <span class="ram-label">RAM</span>
+      <div class="bar"><div class="fill" id="ramFill"></div></div>
+      <span id="ramText">–</span>
+    </div>
   </div>
   <button class="btn update-btn" id="updateBtn" title="LocalAI auf die neueste Version aktualisieren">&#10227; Update<span class="upd-dot hidden" id="updateDot"></span></button>
   <button class="btn danger big" id="stopAllBtn" title="Alle Modelle, Downloads und den Webserver beenden">&#9632; Alles stoppen</button>
@@ -175,6 +180,16 @@
       <div class="chat-main">
         <div class="chat-toolbar">
           <div class="chat-title" id="chatTitle">Chat</div>
+          <label class="think-sel" title="Wie viel das Modell vor der Antwort nachdenkt (nur bei Modellen, die denken können)">🧠 Denken
+            <select id="thinkLevel">
+              <option value="auto">Automatisch</option>
+              <option value="off">Aus</option>
+              <option value="low">Wenig</option>
+              <option value="medium">Mittel</option>
+              <option value="high">Viel</option>
+              <option value="max">Maximal</option>
+            </select></label>
+          <span class="muted small-text" id="thinkHint"></span>
           <button class="btn small" id="chatSettingsBtn">Einstellungen</button>
         </div>
         <div id="chatSettings" class="chat-settings hidden">
@@ -258,6 +273,11 @@
         <p class="muted small-text">OpenVINO speichert kompilierte Modelle (GPU/NPU) in cache\ – dadurch startet ein Modell beim zweiten Mal schneller.</p>
         <button class="btn" id="clearCacheBtn">OpenVINO-Cache leeren</button>
         <span id="cacheStatus" class="muted small-text"></span>
+        <h3 style="margin-top:16px">RAM-Reserve</h3>
+        <p class="muted small-text">So viel Arbeitsspeicher bleibt immer frei. Fällt der freie RAM darunter, bricht LocalAI das
+          Laden ab bzw. stoppt das Modell – damit der Rechner nicht hängt. Auch die RAM-Ampel rechnet mit dieser Reserve.</p>
+        <div class="row gap"><input type="number" id="ramReserve" min="0" max="16384" step="100" style="width:110px"> MB
+          <button class="btn" id="saveReserveBtn">Speichern</button></div>
       </div>
     </div>
     <div class="panel">

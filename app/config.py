@@ -11,6 +11,7 @@ _lock = threading.Lock()
 
 DEFAULTS: dict[str, Any] = {
     "hf_token": "",
+    "ram_reserve_mb": 500,   # so viel RAM muss immer frei bleiben (Modelle werden sonst gestoppt)
 }
 
 
@@ -40,3 +41,12 @@ def save(updates: dict[str, Any]) -> dict[str, Any]:
 
 def hf_token() -> str:
     return (load().get("hf_token") or "").strip()
+
+
+def ram_reserve() -> int:
+    """Mindestens frei zu haltender Arbeitsspeicher in Bytes (Einstellung, Standard 500 MB)."""
+    try:
+        mb = int(load().get("ram_reserve_mb", 500))
+    except (TypeError, ValueError):
+        mb = 500
+    return max(0, min(mb, 16384)) * 1024 * 1024

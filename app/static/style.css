@@ -249,7 +249,7 @@ table.files tr.suggested td { background: #232046; }
   .controls { grid-template-columns: 1fr 1fr; }
   .chat-layout { grid-template-columns: 1fr; }
   .chat-side { max-height: 160px; }
-  .ram .bar { display: none; }
+  .ram .bar, .meter .bar { display: none; }
 }
 table.files td:nth-child(3), table.files td:nth-child(4) { white-space: nowrap; }
 .dl-btns { display: flex; gap: 6px; flex-shrink: 0; }
@@ -313,3 +313,20 @@ table.files td:nth-child(3), table.files td:nth-child(4) { white-space: nowrap; 
 .spin-icon { display: inline-block; animation: spin 1.6s linear infinite; }
 .changes { margin: 6px 0 0 18px; padding: 0; font-size: 13px; }
 .note.good-note { border-color: #245c3e; color: #c9f1db; }
+
+/* ---- Auslastung oben */
+.meters { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-left: auto; }
+.meters .ram { margin-left: 0; }
+.meter { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
+.meter .bar { width: 40px; }
+.meter .mv { min-width: 32px; text-align: left; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.meter.na { opacity: .45; }
+.ram .bar { width: 90px; }
+/* ---- Laden: Fortschritt */
+.load-box { margin: 6px 0 4px; }
+.load-box .progress { margin: 4px 0; }
+.load-box .lt { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12.5px; color: var(--muted); }
+.load-box .lt b { color: var(--text); }
+/* ---- Denken */
+.think-sel { display: flex; flex-direction: row; align-items: center; white-space: nowrap; margin: 0; gap: 6px; font-size: 13px; color: var(--muted); }
+.think-sel select { padding: 3px 6px; font-size: 13px; width: auto; margin-top: 0; display: inline-block; }

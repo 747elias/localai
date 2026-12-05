@@ -9,6 +9,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
+from . import config
 from .paths import GGUF_DIR, MODELS_DIR, OV_DIR
 
 log = logging.getLogger("localai.models")
@@ -496,7 +497,7 @@ def moe_fraction(experts: int | None = None, used: int | None = None, name: str 
 def ssd_estimate(size: int, ctx: int, available: int, moe: float | None, kv_quant: bool = True) -> dict[str, Any]:
     """Schätzung für den SSD-Modus: RAM-Mindestbedarf und ungefähre Tokens/s."""
     kv = int(ctx / 8192 * 0.75 * GB * (0.53 if kv_quant else 1.0))
-    reserve = kv + int(1.5 * GB)                 # KV-Cache + Rechenpuffer + Reserve
+    reserve = kv + int(1.5 * GB) + config.ram_reserve()  # KV-Cache + Rechenpuffer + Mindest-Reserve
     cache = max(0, available - reserve)          # so viel vom Modell bleibt im RAM
     per_tok = size * (moe or 1.0)                # pro Token gelesene Gewichte
     if size <= cache:
@@ -530,8 +531,10 @@ def ssd_estimate(size: int, ctx: int, available: int, moe: float | None, kv_quan
 
 
 def ram_light(need: int, available: int) -> dict[str, Any]:
-    if need <= available * 0.8:
+    """Ampel: passt das Modell in den freien RAM - abzüglich der Mindest-Reserve (Standard 500 MB)?"""
+    usable = available - config.ram_reserve()
+    if need <= usable * 0.8:
         return {"level": "green", "text": "passt in den RAM"}
-    if need <= available:
+    if need <= usable:
         return {"level": "yellow", "text": "knapp - andere Programme schliessen"}
     return {"level": "red", "text": "passt wahrscheinlich nicht in den freien RAM"}

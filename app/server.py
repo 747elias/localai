@@ -20,7 +20,7 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import APP_VERSION, config, devices, engines, hf, models, proc, runner, selftest, selfupdate, stats
+from . import APP_VERSION, config, devices, engines, hf, models, monitor, proc, runner, selftest, selfupdate, stats
 from .paths import IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, ROOT, STATIC_DIR, ensure_dirs, find_uv
 
 log = logging.getLogger("localai.server")
@@ -40,6 +40,8 @@ async def lifespan(app: FastAPI):  # noqa: ANN201
     proc.register_server()
     devices.detect_async()
     hf.downloads.restore()
+    monitor.start()
+    manager.start_watchdog()
     log.info("LocalAI %s bereit.", APP_VERSION)
     yield
     log.info("Webserver wird beendet - räume auf ...")
@@ -90,7 +92,7 @@ def status() -> dict[str, Any]:
     manager.check_alive()
     return {"engine": manager.status(), "ram": devices.ram(), "downloads_active": hf.downloads.active_count(),
             "update": {k: v for k, v in UPDATE.items() if k != "proc"}, "devices_detected": devices.snapshot()["detected"],
-            "selfupdate": selfupdate.STATE}
+            "selfupdate": selfupdate.STATE, "util": monitor.snapshot(), "ram_reserve": config.ram_reserve()}
 
 
 @app.get("/api/system")
@@ -484,6 +486,7 @@ async def chat(payload: dict[str, Any] = Body(...)) -> Any:
         body["temperature"] = float(payload["temperature"])
     if payload.get("max_tokens"):
         body["max_tokens"] = int(payload["max_tokens"])
+    body.update(thinking_params(str(payload.get("thinking") or "auto"), manager.state))
     jid = str(payload.get("job_id") or "")
     if not JOB_ID_RE.match(jid):
         jid = uuid.uuid4().hex[:16]
@@ -510,6 +513,49 @@ async def chat_job_stream(jid: str, start: int = Query(0, alias="from")) -> Any:
     if not job:
         raise HTTPException(404, "Diese Antwort ist nicht mehr vorhanden (Server wurde neu gestartet).")
     return _stream(job, start)
+
+
+THINK_BUDGET = {"low": 512, "medium": 2048, "high": 8192, "max": -1}
+THINK_MSG = "Genug überlegt - jetzt die Antwort."
+
+
+def thinking_params(level: str, st: dict[str, Any]) -> dict[str, Any]:
+    """Denk-Stufe (Aus / Wenig / Mittel / Viel / Maximal) in Engine-Parameter übersetzen.
+
+    * Kennt die Chat-Vorlage Stufen (z. B. gpt-oss: low/medium/high), wird die passende Stufe
+      gesetzt ("reasoning_effort").
+    * Kennt sie nur an/aus (z. B. Qwen3: enable_thinking), begrenzt ein Denk-Budget in Tokens
+      die Länge des Nachdenkens; danach wird das Nachdenken beendet und geantwortet.
+    """
+    if level not in ("off", "low", "medium", "high", "max"):
+        return {}
+    caps = st.get("reasoning") or {}
+    gguf = st.get("format") == "gguf"
+    if level == "off":
+        out: dict[str, Any] = {"chat_template_kwargs": {"enable_thinking": False}}
+        if gguf:
+            out["reasoning_effort"] = "none"
+            out["thinking_budget_tokens"] = 0
+        return out
+    out = {"chat_template_kwargs": {"enable_thinking": True}}
+    levels = caps.get("levels") or []
+    if levels:
+        if level == "max":
+            pick = levels[-1]
+        elif level == "low":
+            pick = levels[0]
+        elif level in levels:
+            pick = level
+        else:
+            pick = levels[len(levels) // 2] if level == "medium" else levels[-1]
+        if gguf:
+            out["reasoning_effort"] = pick
+        else:
+            out["chat_template_kwargs"]["reasoning_effort"] = pick
+    else:
+        out["thinking_budget_tokens"] = THINK_BUDGET[level]
+        out["reasoning_budget_message"] = THINK_MSG
+    return out
 
 
 def _friendly_chat_error(msg: str) -> str:
@@ -541,7 +587,8 @@ async def chat_stop() -> dict[str, Any]:
 def get_settings() -> dict[str, Any]:
     cfg = config.load()
     tok = cfg.get("hf_token") or ""
-    return {"hf_token_set": bool(tok), "hf_token_preview": (tok[:4] + "..." + tok[-3:]) if len(tok) > 8 else ""}
+    return {"hf_token_set": bool(tok), "hf_token_preview": (tok[:4] + "..." + tok[-3:]) if len(tok) > 8 else "",
+            "ram_reserve_mb": int(cfg.get("ram_reserve_mb", 500))}
 
 
 @app.post("/api/settings")
@@ -549,6 +596,11 @@ def set_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     upd: dict[str, Any] = {}
     if "hf_token" in payload:
         upd["hf_token"] = str(payload["hf_token"] or "").strip()
+    if "ram_reserve_mb" in payload:
+        try:
+            upd["ram_reserve_mb"] = max(0, min(int(payload["ram_reserve_mb"]), 16384))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "Ungültige RAM-Reserve.") from exc
     config.save(upd)
     return get_settings()
 

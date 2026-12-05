@@ -85,7 +85,7 @@
     if (tab === "models") loadModels();
     if (tab === "hub") { if (!S.recommendedLoaded) loadRecommended(); if (!S.searchedOnce) doSearch(); }
     if (tab === "settings") { loadSystem(); loadSettings(); loadLogs(); if (S.selfupdate) renderVersion(S.selfupdate); else checkUpdate(false); }
-    if (tab === "chat") { renderChatList(); renderMessages(); setTimeout(() => $("#input").focus(), 50); }
+    if (tab === "chat") { updateThinkHint(); renderChatList(); renderMessages(); setTimeout(() => $("#input").focus(), 50); }
     S.tab = tab;
   }
   window.addEventListener("hashchange", showTab);
@@ -103,7 +103,8 @@
       const e = st.engine;
       if (prev && prev.engine.state !== e.state) {
         if (e.state === "ready") toast(`Modell geladen: ${e.model_name} (${e.device})`, "ok");
-        if (e.state === "error") toast("Laden fehlgeschlagen: " + (e.error || ""), "error");
+        if (e.state === "error") toast((prev.engine.state === "ready" ? "" : e.stopped_by_watchdog ? "" : "Laden fehlgeschlagen: ") + (e.error || ""), "error");
+        if (e.state === "ready") updateThinkHint();
         if (S.tab === "models") loadModels();
         updateChatAvailability();
       }
@@ -127,7 +128,7 @@
     let txt;
     if (!e.model_name) txt = "Kein Modell geladen";
     else txt = `${e.model_name} · ${e.device}${e.ssd ? " · SSD-Modus" : ""} · ${STATE_TXT[e.state] || e.state}`;
-    if (e.state === "loading" && e.started_at) txt += ` (${Math.round(Date.now() / 1000 - e.started_at)} s)`;
+    if (e.state === "loading") txt = `${e.model_name} · lädt ${loadText(e, true)}`;
     if (e.state === "error") txt = `${e.model_name || "Modell"} · ${e.device || ""} · Fehler`;
     $("#statusText").textContent = txt;
     $("#statusPill").title = e.state === "error" ? (e.error || "") : txt;
@@ -137,6 +138,41 @@
     f.style.width = pct.toFixed(1) + "%";
     f.className = "fill" + (pct > 90 ? " crit" : pct > 75 ? " warn" : "");
     $("#ramText").textContent = `${fmtBytes(r.used)} / ${fmtBytes(r.total)}`;
+    $("#ramBox").title = `Arbeitsspeicher: ${fmtBytes(r.used)} belegt von ${fmtBytes(r.total)}, ${fmtBytes(r.available)} frei` +
+      (st.ram_reserve ? `\nMindestens ${fmtBytes(st.ram_reserve)} bleiben immer frei (RAM-Reserve, Einstellungen).` : "");
+    const u = st.util || {};
+    const meter = (id, v, note, label) => {
+      const el = $(id); if (!el) return;
+      el.classList.toggle("na", v == null);
+      $(".mv", el).textContent = v == null ? "–" : Math.round(v) + " %";
+      const f = $(".fill", el); f.style.width = (v || 0) + "%"; f.className = "fill" + (v > 90 ? " crit" : v > 70 ? " warn" : "");
+      el.title = label + (v == null ? ": " + (note || "nicht messbar") : `: ${Math.round(v)} % ausgelastet`);
+    };
+    meter("#mCpu", u.cpu, "", "Prozessor (CPU)");
+    meter("#mGpu", u.gpu, u.gpu_note, "Grafik (GPU)");
+    meter("#mNpu", u.npu, u.npu_note, "NPU (Intel AI Boost)");
+    renderLoadBox();
+  }
+
+  // ---- Laden: Fortschritt und Restzeit
+  function loadText(e, short) {
+    const pct = e.progress != null ? Math.round(e.progress * 100) + " %" : "";
+    const eta = e.eta != null ? (e.eta < 1.5 ? "gleich fertig" : "noch ca. " + fmtDur(e.eta)) : (e.eta_note || "");
+    if (short) return `${pct}${pct && eta ? " · " : ""}${eta.replace("dauert länger als erwartet", "dauert länger")}` || "…";
+    return { pct, eta };
+  }
+  function renderLoadBox() {
+    const e = S.status && S.status.engine;
+    $$(".card .load-slot").forEach(slot => {
+      const card = slot.closest(".card");
+      if (!e || e.state !== "loading" || card.dataset.id !== e.model_id) { slot.innerHTML = ""; return; }
+      const t = loadText(e, false);
+      slot.innerHTML = `<div class="load-box">
+        <div class="progress"><div style="width:${((e.progress || 0) * 100).toFixed(1)}%"></div></div>
+        <div class="lt"><span><b>${esc(e.stage || "Lädt")}</b></span>${t.pct ? `<span>${t.pct}</span>` : ""}
+          <span><b>${esc(t.eta || "")}</b></span><span>bisher ${fmtDur(e.elapsed)}</span>
+          <span title="Grundlage der Restzeit">(${esc(e.eta_source || "")})</span></div></div>`;
+    });
   }
 
   function renderOffline() {
@@ -274,6 +310,7 @@
     const state = isCur ? st.state : null;
     const card = document.createElement("div");
     card.className = "card" + (state === "ready" ? " loaded" : state === "loading" ? " loading" : "");
+    card.dataset.id = m.id;
     const devices = m.devices;
     let device = prefs.device;
     if (!device || !devices.includes(device) || (avail[device] && !avail[device].available)) {
@@ -327,10 +364,12 @@
         </div>
         <div class="ssd-slot"></div>
       </div>
+      <div class="load-slot"></div>
       <div class="mstats"></div>
       <div class="reasons"></div>
       <div class="errslot"></div>`;
     renderStats(card, m);
+    setTimeout(renderLoadBox, 0);
 
     const devSel = $(".dev", card), ctxSel = $(".ctx", card), extra = $(".extra", card), reasons = $(".reasons", card);
     const unavailable = devices.filter(x => avail[x] && !avail[x].available).map(x => `${x}: ${avail[x].reason}`);
@@ -842,8 +881,10 @@
     // <think>...</think> aus dem Antworttext herausloesen (z. B. Qwen3 über OpenVINO)
     let think = "", rest = text;
     const m = rest.match(/^\s*<think>([\s\S]*?)(<\/think>|$)/);
-    if (m) { think = m[1]; rest = m[2] ? rest.slice(m[0].length) : ""; }
-    return { think, rest, open: m && !m[2] };
+    if (m) { think = m[1]; rest = m[2] ? rest.slice(m[0].length) : ""; return { think, rest, open: !m[2] }; }
+    const i = rest.indexOf("</think>");  // Denkblock wurde schon in der Vorlage geöffnet
+    if (i >= 0 && !rest.slice(0, i).includes("<think>")) return { think: rest.slice(0, i), rest: rest.slice(i + 8), open: false };
+    return { think, rest, open: false };
   }
 
   function msgHtml(msg, streaming) {
@@ -892,6 +933,17 @@
   $("#sysPrompt").value = chatSettings.system;
   $("#temperature").value = chatSettings.temperature; $("#tempVal").textContent = chatSettings.temperature;
   $("#maxTokens").value = chatSettings.max_tokens;
+  $("#thinkLevel").value = chatSettings.thinking || "auto";
+  $("#thinkLevel").addEventListener("change", () => { chatSettings.thinking = $("#thinkLevel").value; LS.set("chatSettings", chatSettings); updateThinkHint(); });
+  function updateThinkHint() {
+    const e = S.status && S.status.engine, r = e && e.state === "ready" ? e.reasoning : null, lvl = $("#thinkLevel").value;
+    let h = "";
+    if (r && !r.thinks) h = "Dieses Modell denkt nicht nach – Einstellung ohne Wirkung.";
+    else if (r && lvl === "off") h = "Antwortet direkt, ohne Nachdenken (schneller).";
+    else if (r && r.levels && r.levels.length) h = `Modell kennt die Stufen: ${r.levels.join(", ")}`;
+    else if (r && lvl !== "auto" && lvl !== "off") h = `Begrenzt das Nachdenken auf ca. ${{ low: "500", medium: "2 000", high: "8 000", max: "unbegrenzt viele" }[lvl]} Tokens`;
+    $("#thinkHint").textContent = h;
+  }
   function saveChatSettings() {
     chatSettings.system = $("#sysPrompt").value;
     chatSettings.temperature = +$("#temperature").value;
@@ -959,7 +1011,7 @@
     }
     c.messages.push(asst);
     saveChats(); renderChatList(); renderMessages();
-    const body = JSON.stringify({ job_id: jobId, chat_id: c.id, messages: apiMsgs, temperature: chatSettings.temperature, max_tokens: chatSettings.max_tokens });
+    const body = JSON.stringify({ job_id: jobId, chat_id: c.id, messages: apiMsgs, temperature: chatSettings.temperature, max_tokens: chatSettings.max_tokens, thinking: chatSettings.thinking || "auto" });
     await followJob(c, asst, (signal) => fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body }));
   }
 
@@ -1110,6 +1162,7 @@
     try {
       const d = await api("/api/settings");
       $("#tokenStatus").textContent = d.hf_token_set ? `Token gespeichert (${d.hf_token_preview})` : "Kein Token gespeichert.";
+      if (document.activeElement !== $("#ramReserve")) $("#ramReserve").value = d.ram_reserve_mb;
     } catch (e) { /* */ }
   }
   $("#saveTokenBtn").addEventListener("click", async () => {
@@ -1117,6 +1170,12 @@
     if (!t) { toast("Bitte ein Token eingeben."); return; }
     if (!t.startsWith("hf_") && !confirmBox("Das Token beginnt nicht mit „hf_“. Trotzdem speichern?")) return;
     await api("/api/settings", { body: { hf_token: t } }); $("#hfToken").value = ""; toast("Token gespeichert.", "ok"); loadSettings();
+  });
+  $("#saveReserveBtn").addEventListener("click", async () => {
+    const v = Math.round(+$("#ramReserve").value);
+    if (!(v >= 0)) { toast("Bitte eine Zahl in MB eingeben.", "error"); return; }
+    if (v < 300 && !confirmBox("Weniger als 300 MB Reserve kann den Rechner bei vollem RAM hängen lassen. Trotzdem speichern?")) return;
+    try { await api("/api/settings", { body: { ram_reserve_mb: v } }); toast(`RAM-Reserve: ${v} MB`, "ok"); loadSettings(); } catch (e) { toast(e.message, "error"); }
   });
   $("#clearTokenBtn").addEventListener("click", async () => { await api("/api/settings", { body: { hf_token: "" } }); toast("Token entfernt.", "ok"); loadSettings(); });
 

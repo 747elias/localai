@@ -42,6 +42,16 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
   * **Ø Tokens/s**: Jede Chat-Antwort wird gemessen. Pro Modell und Gerät (CPU, GPU, NPU, SSD-Modus getrennt)
     zeigt die Karte den Durchschnitt – je mehr du ein Modell benutzt, desto genauer wird der Wert. Zusätzlich:
     Anzahl Antworten und Ø Zeit bis zum ersten Token. „Messung zurücksetzen“ setzt die Werte auf null.
+  * **Ladefortschritt**: Beim Laden zeigt die Karte einen Balken mit Prozent, dem aktuellen Schritt und
+    der **Restzeit** („noch ca. 20 s“). Die Restzeit stammt aus dem echten Ladefortschritt (GGUF), sonst aus der
+    gemessenen Ladezeit vom letzten Mal – beim allerersten Laden ist sie nur geschätzt.
+  * **Mindestens 500 MB RAM bleiben immer frei**: Ein Wächter prüft laufend den freien Arbeitsspeicher.
+    Würde er beim Laden unter die Reserve fallen, bricht LocalAI das Laden ab; fällt er während der Benutzung
+    darunter (z. B. weil ein anderes Programm viel RAM braucht), wird das Modell gestoppt – mit Meldung.
+    So hängt sich der Rechner nicht auf. Die Reserve lässt sich unter *Einstellungen & System → Speicher &
+    Cache → RAM-Reserve* ändern. Die RAM-Ampel rechnet die Reserve schon mit ein.
+* **Anzeige oben**: **CPU**, **GPU** und **NPU** – Auslastung live in Prozent (wie im Task-Manager), daneben
+  der **RAM**. „–“ heisst: dieses Gerät lässt sich hier nicht messen (Mauszeiger darauf zeigt den Grund).
 * **Link einfügen** (oben unter *Modelle finden*): einen Hugging-Face-Link wie
   `https://huggingface.co/Qwen/Qwen4-35B-A3B` einfügen → *Öffnen*.
   * Link zu einem **GGUF- oder OpenVINO-Repo** → direkt die Dateiauswahl (Quantisierung, optional mmproj).
@@ -73,7 +83,12 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
   keine Verbindung – die Antwort wird im Server fertig geschrieben und erscheint wieder, sobald die
   Seite offen ist. Gestoppt wird sie nur mit dem Stopp-Knopf.
 * **Chat**: Streaming, Markdown, Codeblöcke mit Kopier-Button, Systemprompt/Temperatur/max. Tokens,
-  „Antwort stoppen“, Anzeige *Zeit bis zum ersten Token* und *Tokens/Sekunde*. Chats werden im Browser
+  „Antwort stoppen“, Anzeige *Zeit bis zum ersten Token* und *Tokens/Sekunde*.
+  **🧠 Denken** (oben im Chat): wie viel ein „denkendes“ Modell (z. B. Qwen3, DeepSeek-R1, gpt-oss) vor der
+  Antwort nachdenkt – *Automatisch* (wie das Modell es will), *Aus* (direkt antworten, viel schneller),
+  *Wenig* / *Mittel* / *Viel* (Nachdenken auf ca. 500 / 2 000 / 8 000 Tokens begrenzt, danach wird
+  geantwortet) oder *Maximal*. Kennt ein Modell eigene Stufen (gpt-oss: low/medium/high), werden diese
+  verwendet. Das Nachdenken erscheint eingeklappt als „Gedankengang“. Chats werden im Browser
   gespeichert (localStorage).
 * **Einstellungen & System**: Hardware, „Engines aktualisieren“, LocalAI-Version, HF-Token, Diagnose, Live-Log.
 * **Update** (Knopf oben rechts, grüner Punkt = neue Version da): siehe „LocalAI aktualisieren“ unten.
@@ -166,7 +181,7 @@ main\
   data\config.json      Einstellungen (HF-Token)
   data\pids.json        laufende Prozesse (zum Aufräumen nach Abstürzen)
   data\downloads.json   Download-Warteschlange (unterbrochene Downloads laufen weiter)
-  data\stats.json       gemessene Tokens/s pro Modell und Gerät
+  data\stats.json       gemessene Tokens/s und Ladezeiten pro Modell und Gerät
   data\installed.json   installierte LocalAI-Version (für den Update-Knopf)
   tools\                uv und Python 3.12
   .venv\                Python-Pakete
@@ -237,6 +252,18 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
 * **Tokens/s-Statistik** (`app/stats.py`, `data/stats.json`): pro Modell und Gerät Summe der Tokens und
   der Rechenzeit → Ø = Tokens / Zeit (lange Antworten zählen stärker). Antworten unter 8 Tokens werden
   nicht gezählt. Gemessen wird im Server, also auch, wenn der Browser zwischendurch zu ist.
+* **RAM-Wächter** (`app/runner.py`): prüft alle 0,3 s den freien Arbeitsspeicher. Zweimal hintereinander
+  unter der Reserve (`ram_reserve_mb` in `data/settings.json`, Standard 500) → Laden abbrechen bzw. Modell
+  stoppen. Die Reserve fliesst auch in RAM-Ampel und SSD-Modus-Berechnung ein.
+* **Restzeit beim Laden**: llama-server meldet über `/models/sse` den Fortschritt beim Einlesen der Gewichte;
+  daraus und aus der gespeicherten Ladezeit (gleitender Mittelwert in `data/stats.json`, `load_times`) wird
+  die Restzeit berechnet. OpenVINO meldet keinen Fortschritt – dort zählt die letzte gemessene Ladezeit.
+* **Denk-Stufe**: LocalAI liest beim Laden die Chat-Vorlage (`/props`). Stufen der Vorlage →
+  `reasoning_effort`; sonst an/aus über `chat_template_kwargs.enable_thinking` und ein Denk-Budget
+  (`thinking_budget_tokens`). Der eigene OpenVINO-Server setzt das Budget selbst um: Er stoppt nach N
+  Denk-Tokens, schliesst den Denkblock (`</think>`) und lässt das Modell die Antwort schreiben.
+* **Auslastung** (`app/monitor.py`): CPU über psutil; GPU und NPU über die Windows-Leistungsindikatoren
+  „GPU Engine – Auslastung“ (dieselbe Quelle wie der Task-Manager), sekündlich.
 * **Download-Zustand**: `data/downloads.json` (Warteschlange, pausierte und unterbrochene Downloads);
   fertige 16-MB-Stücke stehen in `<datei>.part.json`, damit nach einer Unterbrechung höchstens die
   gerade laufenden Stücke neu geladen werden. Netzwerkfehler werden unbegrenzt wiederholt,

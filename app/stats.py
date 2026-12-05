@@ -113,3 +113,28 @@ def forget(model_id: str) -> None:
     with _lock:
         if _load().pop(model_id, None) is not None:
             _save()
+
+
+# --------------------------------------------------------------------------- Ladezeiten
+def record_load(model_id: str, key: str, total: float, weights: float | None) -> None:
+    """Gemessene Ladezeit merken (für die Restzeit-Anzeige beim nächsten Laden)."""
+    if not model_id or total <= 0:
+        return
+    with _lock:
+        d = _load()
+        e = d.setdefault(model_id, {"devices": {}})
+        lt = e.setdefault("load_times", {})
+        old = lt.get(key) or {}
+        # gleitender Mittelwert: neue Messung zählt 60 % (Cache/SSD-Zustand ändert sich)
+        def mix(a: float | None, b: float | None) -> float | None:
+            if b is None:
+                return a
+            return round(b, 2) if a is None else round(0.4 * a + 0.6 * b, 2)
+        lt[key] = {"total": mix(old.get("total"), total), "weights": mix(old.get("weights"), weights),
+                   "n": int(old.get("n", 0)) + 1, "last": round(total, 2)}
+        _save()
+
+
+def load_time(model_id: str, key: str) -> dict[str, Any] | None:
+    with _lock:
+        return ((_load().get(model_id) or {}).get("load_times") or {}).get(key)
