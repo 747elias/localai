@@ -113,6 +113,12 @@ main { flex: 1; overflow: auto; padding: 18px; }
 .card.loaded { border-color: var(--green); box-shadow: 0 0 0 1px var(--green) inset; }
 .card.loading { border-color: var(--yellow); }
 .card-head { display: flex; align-items: flex-start; gap: 12px; justify-content: space-between; }
+.card-name { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.fav-btn { background: none; border: none; cursor: pointer; font-size: 22px; line-height: 1; padding: 0 2px;
+  color: var(--muted); opacity: .55; transition: transform .1s, opacity .1s; }
+.fav-btn:hover { opacity: 1; transform: scale(1.15); }
+.fav-btn.on { color: #f5c542; opacity: 1; }
+.card.fav { border-left: 3px solid #f5c542; }
 .card-title { font-weight: 600; font-size: 15px; word-break: break-all; }
 .card-sub { color: var(--muted); font-size: 12.5px; word-break: break-all; }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }

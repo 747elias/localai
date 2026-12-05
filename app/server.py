@@ -126,6 +126,7 @@ def redetect() -> dict[str, Any]:
 @app.get("/api/models")
 def list_models() -> dict[str, Any]:
     sts = {s["model_id"]: s for s in manager.status_list()}
+    favs = set(config.load().get("favorites") or [])
     ram = devices.ram()
     avail = ram["available"]  # weitere Modelle kommen ZUSÄTZLICH zu den schon geladenen dazu
     items = models.scan()
@@ -141,6 +142,7 @@ def list_models() -> dict[str, Any]:
             m["moe"] = moe is not None
             m["ssd"] = {c: models.ssd_estimate(m["size"], c, avail_m, moe) for c in (2048, 4096, 8192, 16384, 32768)}
         m["loaded"] = st.get("state") in ("loading", "ready")
+        m["favorite"] = m["id"] in favs
         m["stats"] = stats.summary(m["id"])
     return {"models": items, "availability": devices.device_availability(), "ram": ram,
             "ram_available_for_model": avail, "unsupported": models.unsupported_ov_folders(),
@@ -196,6 +198,19 @@ def _ssd_options(raw: Any, m: dict[str, Any]) -> dict[str, Any] | None:
             "threads": threads}
 
 
+@app.post("/api/models/favorite")
+def set_favorite(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Modell als Favorit markieren ({"id": ..., "on": true/false}); gespeichert in data/config.json."""
+    mid = str(payload.get("id", ""))
+    if not models.get(mid):
+        raise HTTPException(404, "Modell nicht gefunden.")
+    favs = [f for f in (config.load().get("favorites") or []) if f != mid]
+    if payload.get("on", True):
+        favs.append(mid)
+    config.save({"favorites": favs})
+    return {"ok": True, "favorite": mid in favs}
+
+
 @app.post("/api/models/stats/reset")
 def reset_model_stats(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     stats.reset(str(payload.get("id", "")))
@@ -222,6 +237,9 @@ def delete_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     except OSError as exc:
         raise HTTPException(500, f"Löschen fehlgeschlagen: {exc}") from exc
     stats.forget(m["id"])
+    favs = config.load().get("favorites") or []
+    if m["id"] in favs:
+        config.save({"favorites": [f for f in favs if f != m["id"]]})
     log.info("Modell gelöscht: %s", m["id"])
     return {"ok": True}
 

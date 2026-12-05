@@ -41,13 +41,21 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
 
 ## Bedienung
 
+Oben gibt es vier Bereiche: **Chat** (Startseite), **Meine Modelle**, **Modelle finden** und
+**Einstellungen & System**.
+
 * **Terminal offen lassen** – solange es offen ist, läuft LocalAI.
 * **Meine Modelle**: Gerät (CPU/GPU/NPU) und Kontextgrösse wählen → *Laden*.
   **Mehrere Modelle gleichzeitig**: Jedes weitere *Laden* lädt das Modell **zusätzlich** – die schon
   geladenen bleiben. Jedes Modell läuft in seiner eigenen Engine (auch gemischt, z. B. eins auf der GPU,
   eins auf der NPU). *Entladen* auf der Karte entlädt nur dieses Modell, *Alle entladen* (oben, ab zwei
   geladenen Modellen) alle. Die Ampel zeigt, ob das Modell **zusätzlich** in den freien Arbeitsspeicher
-  passt – reicht der RAM nicht, zuerst ein anderes Modell entladen. **Standardgerät ist die GPU**, wenn sie verfügbar ist (sonst CPU).
+  passt – reicht der RAM nicht, zuerst ein anderes Modell entladen.
+  * **Favoriten (★)**: Auf den Stern links neben dem Modellnamen klicken. Favoriten stehen immer zuoberst
+    (mit gelbem Rand), lassen sich mit *Eigenschaft → ★ Nur Favoriten* herausfiltern und im **Chat direkt
+    laden**: In der Auswahl *🤖 Modell* stehen sie unter „★ Favoriten – auswählen zum Laden“ (geladen wird
+    mit Gerät, Kontextgrösse und SSD-Modus, die auf der Modellkarte eingestellt sind). Nochmals auf den
+    Stern klicken entfernt den Favoriten. Gespeichert in `data/config.json`. **Standardgerät ist die GPU**, wenn sie verfügbar ist (sonst CPU).
   * Oben steht, wie viel Platz **alle Modelle auf der SSD** belegen (und wie viel auf dem Laufwerk frei ist);
     jede Karte zeigt ihre eigene Belegung (💾) und die **Parameterzahl** (z. B. `8B`, bei MoE `30B · aktiv 3B`
     – direkt aus der GGUF-Datei gezählt).
@@ -238,7 +246,7 @@ localai/
   engines/llamacpp-cpu/, engines/llamacpp-vulkan/
   cache/                OpenVINO-Kompilate (GPU/NPU) und Hugging-Face-Zwischendateien
   logs/                 server.log, engine.log (+ engine-2.log … pro weiterem Modell), downloads.log, update.log, selfupdate.log, start.log
-  data/config.json      Einstellungen (HF-Token)
+  data/config.json      Einstellungen (HF-Token, RAM-Reserve, Favoriten)
   data/pids.json        laufende Prozesse (zum Aufräumen nach Abstürzen)
   data/downloads.json   Download-Warteschlange (unterbrochene Downloads laufen weiter)
   data/stats.json       gemessene Tokens/s und Ladezeiten pro Modell und Gerät
@@ -318,7 +326,7 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   der Rechenzeit → Ø = Tokens / Zeit (lange Antworten zählen stärker). Antworten unter 8 Tokens werden
   nicht gezählt. Gemessen wird im Server, also auch, wenn der Browser zwischendurch zu ist.
 * **RAM-Wächter** (`app/runner.py`): prüft alle 0,3 s den freien Arbeitsspeicher. Zweimal hintereinander
-  unter der Reserve (`ram_reserve_mb` in `data/settings.json`, Standard 500) → laufendes Laden abbrechen,
+  unter der Reserve (`ram_reserve_mb` in `data/config.json`, Standard 500) → laufendes Laden abbrechen,
   sonst das am längsten nicht benutzte Modell stoppen; danach neu messen. Die Reserve fliesst auch in RAM-Ampel und SSD-Modus-Berechnung ein.
 * **Mehrere Modelle** (`app/runner.py`): `EngineManager` hält pro Modell eine `Engine` (eigener Prozess,
   eigener Port ab 8781, eigenes Log). `/api/status` liefert alle als `engines`; der Chat schickt `model_id`

@@ -78,8 +78,8 @@
 
   // ------------------------------------------------------------------ Tabs
   function showTab() {
-    let tab = (location.hash || "#models").slice(1);
-    if (!["models", "hub", "chat", "settings"].includes(tab)) tab = "models";
+    let tab = (location.hash || "#chat").slice(1);
+    if (!["models", "hub", "chat", "settings"].includes(tab)) tab = "chat";
     $$(".tab").forEach(t => t.classList.toggle("hidden", t.id !== "tab-" + tab));
     $$("#tabs a").forEach(a => a.classList.toggle("active", a.dataset.tab === tab));
     if (tab === "models") loadModels();
@@ -219,6 +219,7 @@
       const d = await api("/api/models");
       S.models = d.models; S.availability = d.availability;
       renderModels(d);
+      if (S.tab === "chat") renderModelPicker();
     } catch (e) { toast(e.message, "error"); }
   }
 
@@ -268,6 +269,7 @@
       if (MF.prop === "fits" && m.ram_light.level === "red") return false;
       if (MF.prop === "used" && modelTps(m) == null) return false;
       if (MF.prop === "unused" && m.stats && m.stats.last_used) return false;
+      if (MF.prop === "fav" && !m.favorite) return false;
       return true;
     });
     const by = {
@@ -280,8 +282,9 @@
       added: (a, b) => (b.added || 0) - (a.added || 0),
     };
     out.sort(by[MF.sort] || by.name);
-    // geladenes Modell immer zuerst
-    out.sort((a, b) => (b.loaded ? 1 : 0) - (a.loaded ? 1 : 0));
+    // Favoriten immer zuerst, darin (und danach) geladene Modelle zuerst
+    const rank = (m) => (m.favorite ? 2 : 0) + (m.loaded ? 1 : 0);
+    out.sort((a, b) => rank(b) - rank(a));
     return out;
   }
 
@@ -327,7 +330,7 @@
     const isCur = st.model_id === m.id;  // st = Engine dieses Modells (falls geladen)
     const state = isCur ? st.state : null;
     const card = document.createElement("div");
-    card.className = "card" + (state === "ready" ? " loaded" : state === "loading" ? " loading" : "");
+    card.className = "card" + (state === "ready" ? " loaded" : state === "loading" ? " loading" : "") + (m.favorite ? " fav" : "");
     card.dataset.id = m.id;
     const devices = m.devices;
     let device = prefs.device;
@@ -348,9 +351,12 @@
 
     card.innerHTML = `
       <div class="card-head">
-        <div>
+        <div class="card-name">
+          <button class="fav-btn ${m.favorite ? "on" : ""}" title="${m.favorite ? "Favorit – klicken zum Entfernen" : "Als Favorit markieren (steht dann immer oben und lässt sich im Chat direkt laden)"}">${m.favorite ? "★" : "☆"}</button>
+          <div>
           <div class="card-title">${esc(m.name)}</div>
           <div class="card-sub">${esc(m.repo)}${m.parts > 1 ? ` · ${m.parts} Teildateien` : ""}${m.architecture ? " · " + esc(m.architecture) : ""}</div>
+          </div>
         </div>
         <span class="light ram-light ${m.ram_light.level}" title="Geschätzter Bedarf: ${fmtBytes(m.ram_need)}">${esc(m.ram_light.text)}</span>
       </div>
@@ -497,6 +503,14 @@
         await api("/api/models/load", { body });
         toast(`Lade ${m.name} auf ${dev}${ssd ? " im SSD-Modus" : ""}${others.length ? " (zusätzlich zu " + others.length + " geladenen)" : ""} …`);
         await pollStatus(); loadModels();
+      } catch (e) { toast(e.message, "error"); }
+    });
+    $(".fav-btn", card).addEventListener("click", async () => {
+      try {
+        const r = await api("/api/models/favorite", { body: { id: m.id, on: !m.favorite } });
+        m.favorite = r.favorite;
+        toast(r.favorite ? `★ ${m.name} ist jetzt ein Favorit.` : `${m.name} ist kein Favorit mehr.`, "ok");
+        loadModels();
       } catch (e) { toast(e.message, "error"); }
     });
     $(".unload", card).addEventListener("click", async () => {
@@ -943,26 +957,65 @@
 
   // Welches geladene Modell antwortet in diesem Chat? Pro Chat gemerkt (c.model_id), sonst das zuletzt
   // gewählte bzw. zuletzt benutzte geladene Modell.
-  function chatEngine() {
-    const ready = readyEngines();
-    if (!ready.length) return null;
+  function chosenModelId() {
+    // gewähltes Modell dieses Chats bzw. zuletzt gewähltes - sofern es geladen ist oder gerade lädt
+    const live = engList().filter(e => e.state !== "error");
     const c = currentChat();
-    const pick = [c && c.model_id, LS.get("chatModel", null)].find(id => id && ready.some(e => e.model_id === id));
-    return pick ? engOf(pick) : ready.slice().sort((a, b) => (b.last_used || 0) - (a.last_used || 0))[0];
+    const pick = [c && c.model_id, LS.get("chatModel", null)].find(id => id && live.some(e => e.model_id === id));
+    if (pick) return pick;
+    const ready = readyEngines().sort((a, b) => (b.last_used || 0) - (a.last_used || 0));
+    return ready.length ? ready[0].model_id : (live[0] ? live[0].model_id : null);
   }
+  function chatEngine() {
+    const e = engOf(chosenModelId());
+    return e && e.state === "ready" ? e : null;
+  }
+  const isFav = (id) => (S.models || []).some(m => m.id === id && m.favorite);
   function renderModelPicker() {
-    const sel = $("#chatModel"), cur = chatEngine(), list = engList().filter(e => e.state !== "error");
-    const html = list.length ? list.map(e => `<option value="${esc(e.model_id)}" ${e.state !== "ready" ? "disabled" : ""}>${esc(e.model_name)} · ${esc(e.device)}${e.state === "loading" ? " (lädt …)" : ""}</option>`).join("")
-      : `<option value="">Kein Modell geladen</option>`;
+    const sel = $("#chatModel"), chosen = chosenModelId(), list = engList().filter(e => e.state !== "error");
+    const favs = (S.models || []).filter(m => m.favorite && !list.some(e => e.model_id === m.id))
+      .sort((a, b) => a.name.localeCompare(b.name, "de"));
+    let html = list.map(e => `<option value="${esc(e.model_id)}">${isFav(e.model_id) ? "★ " : ""}${esc(e.model_name)} · ${esc(e.device)}${e.state === "loading" ? " (lädt …)" : ""}</option>`).join("");
+    if (!list.length) html = `<option value="">Kein Modell geladen</option>`;
+    if (favs.length) html += `<optgroup label="★ Favoriten – auswählen zum Laden">${favs.map(m => `<option value="load:${esc(m.id)}">★ ${esc(m.name)} – laden</option>`).join("")}</optgroup>`;
     if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
-    sel.value = cur ? cur.model_id : (list[0] ? "" : "");
-    sel.disabled = !cur;
-    sel.title = cur ? `Antwortet: ${cur.model_name} auf ${cur.device}` : "Kein Modell geladen";
+    sel.value = chosen || "";
+    sel.disabled = !list.length && !favs.length;
+    const e = engOf(chosen);
+    sel.title = e ? `Antwortet: ${e.model_name} auf ${e.device}` : favs.length ? "Favorit auswählen, um ihn zu laden" : "Kein Modell geladen";
   }
-  $("#chatModel").addEventListener("change", () => {
-    const id = $("#chatModel").value; if (!id) return;
+  function chooseChatModel(id) {
     LS.set("chatModel", id);
     const c = currentChat(); if (c) { c.model_id = id; saveChats(); }
+  }
+  // Favorit direkt aus dem Chat laden - mit den Einstellungen der Modellkarte (Gerät, Kontext, SSD-Modus)
+  async function quickLoad(m) {
+    const p = modelPrefs(m.id), av = (S.availability || {})[m.format] || {};
+    const ok = (d) => m.devices.includes(d) && av[d] && av[d].available;
+    const dev = ok(p.device) ? p.device : (["GPU", ...m.devices].find(ok) || "CPU");
+    const ssd = m.format === "gguf" && !!p.ssd;
+    if (!ssd && m.ram_light.level === "red") {
+      const others = engList().filter(x => x.state !== "error");
+      if (!confirmBox(`${m.name} passt wahrscheinlich nicht mehr in den freien Arbeitsspeicher.` + (others.length ? `\n\nTipp: Zuerst ein anderes Modell entladen (${others.map(x => x.model_name).join(", ")}).` : "") + "\n\nTrotzdem laden?")) return false;
+    }
+    const body = { id: m.id, device: dev, ctx: p["ctx_" + dev] || (dev === "NPU" ? 4096 : 8192), mmproj: m.mmproj ? p.mmproj !== false : false };
+    if (ssd) body.ssd = { enabled: true, kv_quant: p.ssd_kv !== false, small_batch: p.ssd_batch !== false, warmup: !!p.ssd_warmup, cpu_moe: p.ssd_cpumoe !== false, threads: +p.ssd_threads || 0 };
+    try {
+      await api("/api/models/load", { body });
+      toast(`Lade ${m.name} auf ${dev} …`);
+      await pollStatus();
+      return true;
+    } catch (e) { toast(e.message, "error"); return false; }
+  }
+  $("#chatModel").addEventListener("change", async () => {
+    const v = $("#chatModel").value; if (!v) return;
+    if (v.startsWith("load:")) {
+      const m = (S.models || []).find(x => x.id === v.slice(5));
+      if (m && await quickLoad(m)) chooseChatModel(m.id);
+      updateChatAvailability();
+      return;
+    }
+    chooseChatModel(v);
     updateChatAvailability();
   });
 
@@ -973,7 +1026,8 @@
     const anyLoading = engList().some(x => x.state === "loading");
     $("#noModelHint").classList.toggle("hidden", !!ready || !S.status);
     if (!ready && anyLoading) { $("#noModelHint").classList.remove("hidden"); $("#noModelHint").innerHTML = '<span class="spinner"></span> Modell wird geladen …'; }
-    else $("#noModelHint").innerHTML = 'Kein Modell geladen. Bitte zuerst unter <a href="#models">Meine Modelle</a> ein Modell laden.';
+    else $("#noModelHint").innerHTML = 'Kein Modell geladen. Bitte zuerst unter <a href="#models">Meine Modelle</a> ein Modell laden' +
+      ((S.models || []).some(m => m.favorite) ? ' – oder oben bei <b>🤖 Modell</b> einen Favoriten (★) wählen.' : '.');
     $("#attachBtn").classList.toggle("hidden", !(ready && e.vision));
     if (!(ready && e.vision)) clearAttachment();
     updateThinkHint();
@@ -1040,7 +1094,7 @@
     const text = input.value.trim();
     if (!text && !S.attachment) return;
     const e = chatEngine();
-    if (!e) { toast(engList().some(x => x.state === "loading") ? "Das Modell wird noch geladen – bitte kurz warten." : "Kein Modell geladen. Bitte zuerst unter „Meine Modelle“ ein Modell laden.", "error"); return; }
+    if (!e) { toast(engList().some(x => x.state === "loading") ? "Das Modell wird noch geladen – bitte kurz warten." : "Kein Modell geladen. Bitte zuerst unter „Meine Modelle“ ein Modell laden" + ((S.models || []).some(m => m.favorite) ? " oder oben einen Favoriten wählen." : "."), "error"); return; }
     let c = currentChat() || newChat();
     c.model_id = e.model_id;
     const userMsg = { role: "user", content: text };
@@ -1370,6 +1424,7 @@
 
   // ------------------------------------------------------------------ Start
   showTab();
+  if ((location.hash || "#chat") !== "#models") loadModels();  // Favoriten für die Modellwahl im Chat
   pollStatus();
   resumePendingJobs();
   setInterval(pollStatus, 1500);
