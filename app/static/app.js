@@ -261,7 +261,7 @@
     const num = (v) => (v === "" || v == null || isNaN(+v)) ? null : +v;
     const pmin = num(MF.pmin), pmax = num(MF.pmax), tmin = num(MF.tps);
     let out = models.filter(m => {
-      const hay = (m.name + " " + m.repo + " " + m.quant + " " + (m.architecture || "")).toLowerCase();
+      const hay = (m.name + " " + m.repo + " " + m.quant + " " + (m.architecture || "") + " " + (m.note || "")).toLowerCase();
       if (q.some(w => !hay.includes(w))) return false;
       if (MF.format && m.format !== MF.format) return false;
       if (MF.device && !m.devices.includes(MF.device)) return false;
@@ -326,7 +326,7 @@
     } else un.classList.add("hidden");
 
     // Offene Eingaben nicht zerstören: nur neu rendern, wenn kein Element fokussiert ist
-    if (!force && list.contains(document.activeElement) && ["SELECT", "INPUT"].includes(document.activeElement.tagName)) return;
+    if (!force && list.contains(document.activeElement) && ["SELECT", "INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
     list.innerHTML = "";
     for (const m of models) list.appendChild(modelCard(m, engOf(m.id) || {}, d.availability[m.format]));
     $("#unloadAllBtn").classList.toggle("hidden", engList().length < 2);
@@ -365,6 +365,10 @@
           <div class="card-title">${esc(m.name)}</div>
           <div class="card-sub">${esc(m.repo)}${m.parts > 1 ? ` · ${m.parts} Teildateien` : ""}${m.architecture ? " · " + esc(m.architecture) : ""}</div>
           </div>
+        </div>
+        <div class="note-wrap">
+          <textarea class="model-note" rows="2" maxlength="4000" spellcheck="true" placeholder="📝 Eigene Notizen zu diesem Modell (z. B. gut für Code, schnell auf NPU …)">${esc(m.note || "")}</textarea>
+          <span class="note-state"></span>
         </div>
         <span class="light ram-light ${m.ram_light.level}" title="Geschätzter Bedarf: ${fmtBytes(m.ram_need)}">${esc(m.ram_light.text)}</span>
       </div>
@@ -512,6 +516,24 @@
         await pollStatus(); loadModels();
       } catch (e) { toast(e.message, "error"); }
     });
+    // ---- Persönliche Notiz: speichert automatisch (kurz nach dem Tippen und beim Verlassen des Felds)
+    const noteEl = $(".model-note", card), noteState = $(".note-state", card);
+    let noteTimer = null, noteSaved = m.note || "";
+    const saveNote = async () => {
+      clearTimeout(noteTimer);
+      const text = noteEl.value;
+      if (text === noteSaved) return;
+      noteState.textContent = "speichert …"; noteState.className = "note-state";
+      try {
+        const r = await api("/api/models/note", { body: { id: m.id, text } });
+        noteSaved = text; m.note = r.note;
+        if (noteEl.value === text) { noteState.textContent = "✓ gespeichert"; noteState.className = "note-state ok"; }
+        setTimeout(() => { if (noteState.textContent === "✓ gespeichert") noteState.textContent = ""; }, 2000);
+      } catch (e) { noteState.textContent = "nicht gespeichert"; noteState.className = "note-state bad"; toast(e.message, "error"); }
+    };
+    noteEl.addEventListener("input", () => { m.note = noteEl.value; clearTimeout(noteTimer); noteTimer = setTimeout(saveNote, 800); });
+    noteEl.addEventListener("blur", saveNote);
+
     $(".fav-btn", card).addEventListener("click", async () => {
       try {
         const r = await api("/api/models/favorite", { body: { id: m.id, on: !m.favorite } });

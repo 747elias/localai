@@ -144,7 +144,9 @@ def redetect() -> dict[str, Any]:
 @app.get("/api/models")
 def list_models() -> dict[str, Any]:
     sts = {s["model_id"]: s for s in manager.status_list()}
-    favs = set(config.load().get("favorites") or [])
+    cfg = config.load()
+    favs = set(cfg.get("favorites") or [])
+    notes = cfg.get("notes") or {}
     ram = devices.ram()
     avail = ram["available"]  # weitere Modelle kommen ZUSÄTZLICH zu den schon geladenen dazu
     items = models.scan()
@@ -161,6 +163,7 @@ def list_models() -> dict[str, Any]:
             m["ssd"] = {c: models.ssd_estimate(m["size"], c, avail_m, moe) for c in (2048, 4096, 8192, 16384, 32768)}
         m["loaded"] = st.get("state") in ("loading", "ready")
         m["favorite"] = m["id"] in favs
+        m["note"] = str(notes.get(m["id"]) or "")
         m["stats"] = stats.summary(m["id"])
     return {"models": items, "availability": devices.device_availability(), "ram": ram,
             "ram_available_for_model": avail, "unsupported": models.unsupported_ov_folders(),
@@ -227,6 +230,26 @@ def set_favorite(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         favs.append(mid)
     config.save({"favorites": favs})
     return {"ok": True, "favorite": mid in favs}
+
+
+NOTE_MAX = 4000
+
+
+@app.post("/api/models/note")
+def set_note(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Persönliche Notiz zu einem Modell ({"id": ..., "text": ...}); gespeichert in data/config.json.
+    Bleibt auch nach dem Löschen erhalten - lädt man das Modell wieder herunter, ist die Notiz wieder da."""
+    mid = str(payload.get("id", ""))
+    if not mid:
+        raise HTTPException(400, "Modell fehlt.")
+    text = str(payload.get("text") or "")[:NOTE_MAX]
+    notes = dict(config.load().get("notes") or {})
+    if text.strip():
+        notes[mid] = text
+    else:
+        notes.pop(mid, None)
+    config.save({"notes": notes})
+    return {"ok": True, "note": notes.get(mid, "")}
 
 
 @app.post("/api/models/stats/reset")

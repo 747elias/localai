@@ -47,6 +47,9 @@ Oben gibt es vier Bereiche: **Chat** (Startseite), **Meine Modelle**, **Modelle 
   eins auf der NPU). *Entladen* auf der Karte entlädt nur dieses Modell, *Alle entladen* (oben, ab zwei
   geladenen Modellen) alle. Die Ampel zeigt, ob das Modell **zusätzlich** in den freien Arbeitsspeicher
   passt – reicht der RAM nicht, zuerst ein anderes Modell entladen.
+  * **📝 Notizen**: Neben dem Modellnamen ist ein Textfeld für eigene Notizen (z. B. „gut für Code“,
+    „schnell auf der NPU“). Wird automatisch gespeichert (`data\config.json`), die Suche findet auch
+    Notizen. Löscht man ein Modell, bleibt die Notiz erhalten und ist nach erneutem Herunterladen wieder da.
   * **Favoriten (★)**: Auf den Stern links neben dem Modellnamen klicken. Favoriten stehen immer zuoberst
     (mit gelbem Rand), lassen sich mit *Eigenschaft → ★ Nur Favoriten* herausfiltern und im **Chat direkt
     laden**: In der Auswahl *🤖 Modell* stehen sie unter „★ Favoriten – auswählen zum Laden“ (geladen wird
@@ -255,7 +258,7 @@ main\
   engines\llamacpp-cpu\, engines\llamacpp-vulkan\
   cache\                OpenVINO-Kompilate (GPU/NPU) und Hugging-Face-Zwischendateien
   logs\                 server.log, engine.log (+ engine-2.log … pro weiterem Modell), voice.log, downloads.log, update.log, selfupdate.log, start.log
-  data\config.json      Einstellungen (HF-Token, RAM-Reserve, Favoriten, Spracheingabe)
+  data\config.json      Einstellungen (HF-Token, RAM-Reserve, Favoriten, Notizen, Spracheingabe)
   data\pids.json        laufende Prozesse (zum Aufräumen nach Abstürzen)
   data\downloads.json   Download-Warteschlange (unterbrochene Downloads laufen weiter)
   data\stats.json       gemessene Tokens/s und Ladezeiten pro Modell und Gerät
