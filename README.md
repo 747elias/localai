@@ -12,6 +12,12 @@ Bedienung über eine Weboberfläche unter <http://127.0.0.1:8765>. Nichts verlä
    nur bitte **nicht** unter `C:\Programme`, weil dort keine Schreibrechte bestehen.
 2. Doppelklick auf **`start.bat`**. Fertig.
 
+Es bleibt **kein Fenster offen**: `start.bat` startet sich sofort unsichtbar im Hintergrund neu, und der
+Browser öffnet direkt eine Startseite. Sobald der Webserver bereit ist (ab dem zweiten Start nach wenigen
+Sekunden), wechselt sie von selbst zu LocalAI. Beim ersten Start zeigt sie, was gerade eingerichtet wird.
+Wenn etwas schiefgeht, steht der Fehler dort (Details in `logs\start.log`).
+Läuft LocalAI schon, öffnet ein Doppelklick auf `start.bat` einfach wieder die Weboberfläche.
+
 Windows-SmartScreen fragt evtl. beim ersten Mal nach („Windows hat den PC geschützt“):
 „Weitere Informationen“ → „Trotzdem ausführen“.
 
@@ -22,17 +28,19 @@ Windows-SmartScreen fragt evtl. beim ersten Mal nach („Windows hat den PC gesc
 | 1 | `uv` (Paketverwaltung) nach `tools\uv\` | ca. 20 MB |
 | 2 | Python 3.12 nach `tools\python\` und alle Pakete (FastAPI, OpenVINO GenAI …) nach `.venv\` | ca. 400–600 MB |
 | 3 | llama.cpp (neueste Version) für CPU und Vulkan-GPU nach `engines\` | ca. 2 × 30–60 MB |
-| 4 | Webserver startet, der Browser öffnet sich automatisch | – |
+| 4 | Webserver startet, die Startseite im Browser wechselt zu LocalAI | – |
 
 Alles bleibt im App-Ordner, es wird nichts systemweit installiert, keine Admin-Rechte nötig.
-Ab dem zweiten Start dauert es nur noch wenige Sekunden.
+Ab dem zweiten Start dauert es nur noch wenige Sekunden: Pakete und Engines werden nur noch geprüft,
+wenn sie fehlen oder sich nach einem Update geändert haben.
 
 ## Bedienung
 
 Oben gibt es vier Bereiche: **Chat** (Startseite), **Meine Modelle**, **Modelle finden** und
 **Einstellungen & System**.
 
-* **Konsolenfenster offen lassen** – solange es offen ist, läuft LocalAI.
+* LocalAI läuft **im Hintergrund ohne Fenster**, bis du *Alles stoppen* klickst. Den Browser-Tab kannst du
+  schliessen und später wieder öffnen (`http://127.0.0.1:8765` oder nochmals `start.bat`).
 * **Meine Modelle**: Gerät (CPU/GPU/NPU) und Kontextgrösse wählen → *Laden*.
   **Mehrere Modelle gleichzeitig**: Jedes weitere *Laden* lädt das Modell **zusätzlich** – die schon
   geladenen bleiben. Jedes Modell läuft in seiner eigenen Engine (auch gemischt, z. B. eins auf der GPU,
@@ -91,7 +99,7 @@ Oben gibt es vier Bereiche: **Chat** (Startseite), **Meine Modelle**, **Modelle 
   * **Pause / Fortsetzen**: bereits geladene Teile bleiben erhalten. Nur „Abbrechen“ löscht sie.
   * **Internet weg?** Der Download wartet („Wartet auf Verbindung …“) und läuft von selbst weiter,
     sobald die Verbindung wieder da ist – auch nach längerer Zeit oder Standby.
-  * **LocalAI beendet** (Alles stoppen, Konsole geschlossen, Absturz)? Beim nächsten Start von
+  * **LocalAI beendet** (Alles stoppen, Absturz, PC ausgeschaltet)? Beim nächsten Start von
     `start.bat` laufen unterbrochene Downloads automatisch an der gleichen Stelle weiter.
 * **Chat-Antworten laufen im Hintergrund weiter**: Seite neu laden (Strg+R), Tab schliessen oder kurz
   keine Verbindung – die Antwort wird im Server fertig geschrieben und erscheint wieder, sobald die
@@ -118,7 +126,9 @@ Oben gibt es vier Bereiche: **Chat** (Startseite), **Meine Modelle**, **Modelle 
 * **Alles stoppen** (roter Button): beendet Modelle, Downloads und den Webserver.
   Zum Neustarten wieder `start.bat` ausführen.
 * **`stop.bat`**: Notfall-Stopp, falls die Weboberfläche nicht mehr reagiert.
-* Wird das Konsolenfenster geschlossen, enden auch alle Modell-Prozesse automatisch.
+* Endet der Webserver (auch bei einem Absturz), enden auch alle Modell-Prozesse automatisch.
+* **Fehlersuche**: `start.bat visible` in der Eingabeaufforderung startet ohne Verstecken des Fensters;
+  alle Meldungen stehen in `logs\start.log` und `logs\server.log`.
 
 ## Spracheingabe (Diktieren mit lokaler KI)
 
@@ -182,8 +192,8 @@ Ohne deine Zustimmung wird nie etwas installiert. Von Hand geht es jederzeit unt
 * Die neueste Version kommt von GitHub (`github.com/747elias/localai`, Branch `main`).
 * Ersetzt werden **nur Programmdateien** (`app\`, Start-/Stopp-Skript, README, `pyproject.toml`, `uv.lock`).
   **Modelle, Engines, Chats, Einstellungen, Downloads und Messwerte bleiben erhalten.**
-* Danach startet LocalAI von selbst neu (das Konsolenfenster bleibt offen; neue
-  Python-Pakete installiert `start.bat` dabei automatisch). Die Webseite lädt sich von selbst neu.
+* Danach startet LocalAI von selbst im Hintergrund neu (neue Python-Pakete installiert `start.bat`
+  dabei automatisch). Die Webseite lädt sich von selbst neu.
   Ein geladenes Modell muss danach neu geladen werden; laufende Downloads machen von selbst weiter.
 * Falls LocalAI nach einem Update nicht wieder startet: `start.bat` ausführen. Das Update-Protokoll steht
   unter *Live-Log → LocalAI-Update* bzw. in `logs\selfupdate.log`.
@@ -381,7 +391,14 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
 * **RAM-Ampel**: Bedarf ≈ Dateigrösse × 1,05 + KV-Cache (ca. 0,75 GB je 8k Kontext) + 0,8–1,2 GB Puffer;
   grün ≤ 80 % des freien RAMs, gelb ≤ 100 %, sonst rot. Der RAM eines gerade geladenen Modells zählt als frei,
   weil es beim Laden eines anderen beendet wird. Grobe Schätzung!
-* **Prozesse**: Windows *Job Object* mit „Kill on close“ – schliesst man das Konsolenfenster, beendet
+* **Unsichtbarer Start**: `start.bat` startet sich per PowerShell `Start-Process -WindowStyle Hidden` neu
+  (ein kurzes Aufblitzen des Fensters lässt sich bei .bat-Dateien nicht vermeiden). Die Startseite
+  `app\static\starting.html` wird als Datei geöffnet und liest alle 0,5 s `data\start-status.js`
+  (Schritt bzw. Fehler; geschrieben von `start.bat`, „bereit“ vom Server mit `--mark-ready`).
+  `data\start.lock` (von cmd offen gehalten, solange LocalAI läuft) verhindert doppelte Starts.
+  `uv sync` läuft nur, wenn sich `pyproject.toml`/`uv.lock` seit dem letzten Mal geändert haben
+  (`.venv\localai-sync.stamp`).
+* **Prozesse**: Windows *Job Object* mit „Kill on close“ – endet der Webserver, beendet
   Windows alle Unterprozesse. Zusätzlich `data\pids.json`: beim Start werden verwaiste Prozesse aufgeräumt.
   „Alles stoppen“ beendet ganze Prozessbäume (psutil).
 * **Engines aktualisieren**: lädt die neueste llama.cpp-Version (ersetzt den Ordner atomar) und führt

@@ -1,4 +1,8 @@
-"""Startpunkt: python -m app [--open-browser]"""
+"""Startpunkt: python -m app [--open-browser | --mark-ready]
+
+--mark-ready (start.bat unter Windows): Sobald der Server antwortet, wird data/start-status.js auf "ready"
+gesetzt - die Startseite im Browser (app/static/starting.html) wechselt dann von selbst zu LocalAI.
+"""
 from __future__ import annotations
 
 import argparse
@@ -13,7 +17,7 @@ import webbrowser
 
 import httpx
 
-from .paths import LOGS_DIR, WEB_HOST, WEB_PORT, ensure_dirs
+from .paths import DATA_DIR, LOGS_DIR, WEB_HOST, WEB_PORT, ensure_dirs
 
 URL = f"http://{WEB_HOST}:{WEB_PORT}"
 
@@ -27,10 +31,11 @@ def setup_logging() -> None:
                                               encoding="utf-8")
     fh.setFormatter(fmt)
     root.addHandler(fh)
-    ch = logging.StreamHandler(sys.stdout)
-    ch.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
-    ch.setLevel(logging.INFO)
-    root.addHandler(ch)
+    if sys.stdout is not None and sys.stdout.isatty():  # nur mit sichtbarem Terminal (Linux)
+        ch = logging.StreamHandler(sys.stdout)
+        ch.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
+        ch.setLevel(logging.INFO)
+        root.addHandler(ch)
     for noisy in ("httpx", "httpcore", "uvicorn.access"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
@@ -65,14 +70,37 @@ def open_browser_when_ready() -> None:
     threading.Thread(target=run, daemon=True).start()
 
 
+def write_start_status(step: str) -> None:
+    try:
+        ensure_dirs()
+        (DATA_DIR / "start-status.js").write_text('window.LOCALAI_START={step:"%s",code:""};\n' % step,
+                                                  encoding="ascii")
+    except OSError:
+        pass
+
+
+def mark_ready_when_running() -> None:
+    def run() -> None:
+        for _ in range(1200):
+            if is_running():
+                write_start_status("ready")
+                return
+            time.sleep(0.25)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="LocalAI Webserver")
     ap.add_argument("--open-browser", action="store_true")
+    ap.add_argument("--mark-ready", action="store_true")
     args = ap.parse_args()
 
     if is_running():
         print("LocalAI laeuft bereits - oeffne nur den Browser.")
-        if args.open_browser:
+        if args.mark_ready:
+            write_start_status("ready")
+        elif args.open_browser:
             webbrowser.open(URL)
         return 0
     for _ in range(20):  # alter Server beendet sich evtl. gerade noch
@@ -81,7 +109,9 @@ def main() -> int:
         time.sleep(0.5)
     if is_running():
         print("LocalAI laeuft bereits - oeffne nur den Browser.")
-        if args.open_browser:
+        if args.mark_ready:
+            write_start_status("ready")
+        elif args.open_browser:
             webbrowser.open(URL)
         return 0
     if port_busy():
@@ -101,7 +131,9 @@ def main() -> int:
                          timeout_graceful_shutdown=5)
     server = uvicorn.Server(cfg)
     SERVER_HOLDER["server"] = server
-    if args.open_browser:
+    if args.mark_ready:
+        mark_ready_when_running()
+    elif args.open_browser:
         open_browser_when_ready()
     if os.name != "nt":
         # Terminal geschlossen (SIGHUP) -> sauber beenden wie bei Strg+C (Modelle beenden,
@@ -118,7 +150,7 @@ def main() -> int:
     print()
     print("  LocalAI laeuft:  " + URL)
     if os.name == "nt":
-        print("  Dieses Fenster offen lassen. Beenden: Button 'Alles stoppen' oder Fenster schliessen.")
+        print("  LocalAI laeuft im Hintergrund. Beenden: Button 'Alles stoppen' (oder stop.bat).")
     else:
         print("  Dieses Terminal offen lassen. Beenden: Button 'Alles stoppen', Strg+C oder Terminal schliessen.")
     print()

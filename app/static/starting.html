@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>LocalAI startet …</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Startseite: start.bat öffnet sie sofort (als Datei, noch ohne Webserver). Sie liest alle paar
+     hundert Millisekunden data/start-status.js (schreibt start.bat bzw. der Server) und wechselt zu
+     LocalAI, sobald der Webserver bereit ist. -->
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         background: #111318; color: #e6e8ee; font: 15px/1.5 system-ui, "Segoe UI", sans-serif; }
+  .box { width: min(560px, 92vw); background: #1a1d24; border: 1px solid #2a2f3a; border-radius: 14px;
+         padding: 28px 30px; box-shadow: 0 10px 40px rgba(0,0,0,.35); }
+  h1 { margin: 0 0 18px; font-size: 22px; }
+  .row { display: flex; align-items: center; gap: 14px; }
+  .spin { width: 22px; height: 22px; flex: none; border: 3px solid #333a48; border-top-color: #7c6cff;
+          border-radius: 50%; animation: s 0.9s linear infinite; }
+  @keyframes s { to { transform: rotate(360deg); } }
+  #text { font-weight: 600; }
+  .muted { color: #9aa1b2; font-size: 13.5px; margin-top: 14px; }
+  .err { display: none; margin-top: 16px; padding: 12px 14px; border-radius: 10px; background: #3a1d22;
+         border: 1px solid #7a2e38; color: #ffd6db; }
+  .err b { display: block; margin-bottom: 4px; }
+  code { background: #262a33; padding: 1px 5px; border-radius: 5px; }
+  a { color: #a89cff; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>LocalAI</h1>
+  <div class="row" id="busy"><div class="spin"></div><div id="text">LocalAI wird gestartet …</div></div>
+  <div class="muted" id="hint">Diese Seite wechselt von selbst zu LocalAI, sobald alles bereit ist.</div>
+  <div class="muted" id="time"></div>
+  <div class="err" id="err"></div>
+</div>
+<script>
+(function () {
+  "use strict";
+  const STEPS = {
+    start:   ["LocalAI wird gestartet …", ""],
+    uv:      ["Erster Start: Lade uv herunter (ca. 20 MB) …", "Das passiert nur beim ersten Start. Insgesamt dauert die Einrichtung etwa 3–10 Minuten, je nach Internet."],
+    install: ["Erster Start: Python und Pakete werden eingerichtet …", "Das passiert nur beim ersten Start und dauert einige Minuten (ca. 1–2 GB Download)."],
+    sync:    ["Neue Python-Pakete werden installiert …", "Nach einem Update werden neue Pakete einmalig nachgeladen. Das dauert meist unter einer Minute."],
+    engines: ["Erster Start: llama.cpp-Engines werden heruntergeladen …", "Einmalig ca. 30–80 MB je Engine."],
+    server:  ["Webserver startet …", ""],
+    stopped: ["LocalAI wurde beendet.", "Zum Starten wieder start.bat doppelklicken."],
+  };
+  const ERRORS = {
+    uv:    ["uv konnte nicht heruntergeladen werden.", "Bitte die Internetverbindung prüfen und start.bat nochmals doppelklicken."],
+    sync:  ["Die Python-Umgebung konnte nicht eingerichtet werden.", "Mögliche Ursachen: keine Internetverbindung, zu wenig Speicherplatz, ein Virenscanner blockiert Dateien. Danach start.bat nochmals doppelklicken."],
+    nopy:  ["Python fehlt nach der Einrichtung (.venv\\Scripts\\python.exe).", "Den Ordner .venv löschen und start.bat nochmals doppelklicken."],
+    port:  ["Port 8765 ist von einem anderen Programm belegt.", "Bitte das andere Programm beenden oder den PC neu starten, danach start.bat nochmals doppelklicken."],
+    crash: ["Der LocalAI-Server wurde unerwartet beendet.", "Details stehen in logs\\server.log. start.bat nochmals doppelklicken."],
+  };
+  const t0 = Date.now();
+  let step = "start", stepSince = Date.now(), done = false;
+  const $ = (id) => document.getElementById(id);
+
+  function show(st) {
+    if (!st || done) return;
+    if (st.step !== step) { step = st.step; stepSince = Date.now(); }
+    if (st.step === "ready") {
+      done = true;
+      $("text").textContent = "Bereit – LocalAI wird geöffnet …";
+      location.replace("http://127.0.0.1:8765/");
+      return;
+    }
+    if (st.step === "error") {
+      done = true;
+      const e = ERRORS[st.code] || ERRORS[String(st.code || "").split(" ")[0]] || ERRORS.crash;
+      const extra = String(st.code || "").startsWith("crash ") ? " (Fehlercode " + String(st.code).slice(6) + ")" : "";
+      $("busy").style.display = "none"; $("hint").style.display = "none"; $("time").style.display = "none";
+      $("err").style.display = "block";
+      $("err").innerHTML = "<b></b><span></span><div class='muted'>Protokoll: <code>logs\\start.log</code> im LocalAI-Ordner.</div>";
+      $("err").querySelector("b").textContent = e[0] + extra;
+      $("err").querySelector("span").textContent = e[1];
+      return;
+    }
+    const s = STEPS[st.step] || STEPS.start;
+    $("text").textContent = s[0];
+    $("hint").textContent = (s[1] ? s[1] + " " : "") + (st.step === "stopped" ? "" : "Diese Seite wechselt von selbst zu LocalAI, sobald alles bereit ist.");
+    if (st.step === "stopped") { done = true; $("busy").querySelector(".spin").style.display = "none"; }
+  }
+
+  function poll() {
+    if (done) return;
+    window.LOCALAI_START = null;
+    const sc = document.createElement("script");
+    sc.src = "../../data/start-status.js?t=" + Date.now();
+    sc.onload = () => { show(window.LOCALAI_START); sc.remove(); };
+    sc.onerror = () => sc.remove();
+    document.head.appendChild(sc);
+    const sec = Math.round((Date.now() - t0) / 1000);
+    $("time").textContent = sec >= 3 ? "Läuft seit " + (sec >= 60 ? Math.floor(sec / 60) + " min " : "") + (sec % 60) + " s" : "";
+    if (step === "server" && Date.now() - stepSince > 120000)
+      $("hint").textContent = "Das dauert ungewöhnlich lange. Details stehen in logs\\server.log im LocalAI-Ordner.";
+    setTimeout(poll, 500);
+  }
+  poll();
+})();
+</script>
+</body>
+</html>
