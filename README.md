@@ -91,7 +91,7 @@ Ab dem zweiten Start dauert es nur noch wenige Sekunden.
   verwendet. Das Nachdenken erscheint eingeklappt als „Gedankengang“. Chats werden im Browser
   gespeichert (localStorage).
 * **Einstellungen & System**: Hardware, „Engines aktualisieren“, LocalAI-Version, HF-Token, Diagnose, Live-Log.
-* **Update** (Knopf oben rechts, grüner Punkt = neue Version da): siehe „LocalAI aktualisieren“ unten.
+* **Updates**: LocalAI sucht bei jedem Start nach einer neuen Version und fragt dich – siehe „LocalAI aktualisieren“ unten.
 * **Alles stoppen** (roter Button): beendet Modelle, Downloads und den Webserver.
   Zum Neustarten wieder `start.bat` ausführen.
 * **`stop.bat`**: Notfall-Stopp, falls die Weboberfläche nicht mehr reagiert.
@@ -107,10 +107,17 @@ Unter **Modelle finden → Empfohlen für diesen Laptop**:
    Der erste NPU-Start kompiliert das Modell und kann einige Minuten dauern; danach liegt das Ergebnis im
    Cache (`cache\openvino\NPU`) und der nächste Start ist deutlich schneller.
 
-## LocalAI aktualisieren (Update-Knopf)
+## LocalAI aktualisieren
 
-Oben rechts auf **Update** klicken. LocalAI zeigt die installierte und die neueste Version (und was sich
-geändert hat) → **Jetzt aktualisieren**. Ist eine neue Version da, hat der Knopf einen grünen Punkt.
+Bei **jedem Start** sucht LocalAI automatisch nach einer neuen Version. Gibt es eine, erscheint in der
+Weboberfläche die Frage **„Neue LocalAI-Version verfügbar“** mit der installierten und der neuen Version:
+
+* **Jetzt aktualisieren** → das Update wird installiert und LocalAI startet neu.
+* **Später** → nichts passiert. Beim nächsten Start von LocalAI wirst du wieder gefragt.
+
+Ohne deine Zustimmung wird nie etwas installiert. Von Hand geht es jederzeit unter
+*Einstellungen & System → LocalAI-Version* (**Nach Updates suchen** / **Update …**).
+
 
 * Die neueste Version kommt von GitHub (`github.com/747elias/localai`, Branch `main`).
 * Ersetzt werden **nur Programmdateien** (`app\`, Start-/Stopp-Skript, README, `pyproject.toml`, `uv.lock`).
@@ -182,7 +189,7 @@ main\
   data\pids.json        laufende Prozesse (zum Aufräumen nach Abstürzen)
   data\downloads.json   Download-Warteschlange (unterbrochene Downloads laufen weiter)
   data\stats.json       gemessene Tokens/s und Ladezeiten pro Modell und Gerät
-  data\installed.json   installierte LocalAI-Version (für den Update-Knopf)
+  data\installed.json   installierte LocalAI-Version (für die Update-Prüfung)
   tools\                uv und Python 3.12
   .venv\                Python-Pakete
 ```
@@ -236,7 +243,9 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   gespeichert); nach Neuladen/Abbruch holt die Seite über `/api/chat/jobs/<id>/stream?from=N` die
   verpassten Teile nach. Fertige Antworten hält der Server 30 Minuten bereit; der Zwischenstand wird
   zusätzlich alle 1,5 s im Browser gespeichert.
-* **Self-Update** (`app/selfupdate.py`): neueste Version über die GitHub-API (`commits/main`, Ersatz:
+* **Self-Update** (`app/selfupdate.py`): Prüfung einmal bei jedem Programmstart im Hintergrund (nur prüfen);
+  die Weboberfläche fragt einmal pro Start (Kennung `boot`), installiert wird nur nach Zustimmung. Neueste
+  Version über die GitHub-API (`commits/main`, Ersatz:
   Git-Protokoll `info/refs`), Download als ZIP des Commits, Prüfung, dann Dateien einzeln atomar ersetzen;
   im Repository entfernte Dateien unter `app/` werden gelöscht. Der Server beendet sich mit **Code 42**;
   `start.bat`/`start.sh` starten darauf neu (mit `uv sync`, ohne neues Browserfenster). Eine laufende

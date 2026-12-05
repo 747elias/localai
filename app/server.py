@@ -42,11 +42,25 @@ async def lifespan(app: FastAPI):  # noqa: ANN201
     hf.downloads.restore()
     monitor.start()
     manager.start_watchdog()
+    if not (ROOT / ".git").exists():  # bei jedem Programmstart einmal nach Updates suchen (nur prüfen, nichts installieren)
+        threading.Thread(target=_startup_update_check, daemon=True, name="update-check").start()
     log.info("LocalAI %s bereit.", APP_VERSION)
     yield
     log.info("Webserver wird beendet - räume auf ...")
     _stop_everything()
     proc.clear_server_entry()
+
+
+BOOT_ID = f"{os.getpid()}-{int(time.time())}"  # ändert sich bei jedem Programmstart
+
+
+def _startup_update_check() -> None:
+    res = selfupdate.check(force=True)
+    if res.get("available"):
+        log.info("Neue LocalAI-Version verfügbar (%s) - die Weboberfläche fragt, ob installiert werden soll.",
+                 (res.get("latest") or {}).get("sha", "")[:7])
+    elif res.get("error"):
+        log.info("Update-Prüfung: %s", res["error"])
 
 
 def _stop_everything() -> None:
@@ -744,6 +758,7 @@ def selfupdate_check(force: bool = False) -> dict[str, Any]:
     res = selfupdate.check(force=force)
     res["state"] = selfupdate.STATE
     res["dev"] = (ROOT / ".git").exists()
+    res["boot"] = BOOT_ID
     return res
 
 

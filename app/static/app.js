@@ -1217,9 +1217,6 @@
   }
   function renderVersion(u) {
     S.selfupdate = u;
-    $("#updateDot").classList.toggle("hidden", !u.available);
-    $("#updateBtn").title = u.available ? "Neue Version verfügbar – klicken zum Aktualisieren" : "LocalAI auf die neueste Version aktualisieren";
-    $("#updateBtn").classList.toggle("has-update", !!u.available);
     const vi = $("#versionInfo");
     if (vi) vi.innerHTML = `<div class="k">Installiert</div><div class="v">${fmtVersion(u.current)}</div>
       <div class="k">Neueste</div><div class="v">${u.latest ? fmtVersion(u.latest) : `<span style="color:var(--yellow)">${esc(u.error || "unbekannt")}</span>`}</div>
@@ -1229,9 +1226,10 @@
     try { const u = await api("/api/selfupdate" + (force ? "?force=true" : "")); renderVersion(u); return u; }
     catch (e) { if (force) toast(e.message, "error"); return null; }
   }
-  async function openUpdateDialog() {
-    openModal("LocalAI aktualisieren", '<span class="spinner"></span> Suche nach der neuesten Version …');
-    const u = await checkUpdate(true);
+  async function openUpdateDialog(pre) {
+    const asked = !!(pre && pre.available);  // automatisch beim Programmstart gefragt
+    openModal(asked ? "Neue LocalAI-Version verfügbar" : "LocalAI aktualisieren", '<span class="spinner"></span> Suche nach der neuesten Version …');
+    const u = asked ? pre : await checkUpdate(true);
     if (!u) { $("#modalBody").innerHTML = '<div class="note err">Keine Verbindung zum LocalAI-Server.</div>'; return; }
     const e = S.status && S.status.engine;
     const busy = [];
@@ -1244,13 +1242,15 @@
     if (u.dev) html += `<div class="note warn">Dieser Ordner ist ein Git-Arbeitsordner (Entwicklung). Bitte mit „git pull“ aktualisieren.</div>`;
     else if (u.latest) {
       if (u.available) {
-        html += `<div class="note"><b>Neue Version verfügbar.</b>${u.changes && u.changes.length ? `<ul class="changes">${u.changes.map(c => `<li>${esc(c.message)}</li>`).join("")}</ul>` : ""}</div>`;
+        html += `<div class="note"><b>Neue Version verfügbar.</b>${asked ? " Soll sie jetzt installiert werden?" : ""}${u.changes && u.changes.length ? `<ul class="changes">${u.changes.map(c => `<li>${esc(c.message)}</li>`).join("")}</ul>` : ""}</div>`;
       } else html += `<div class="note good-note">LocalAI ist auf dem neuesten Stand.</div>`;
       html += `<p class="small-text">Das Update ersetzt nur die Programmdateien und startet LocalAI neu (dauert meist unter einer Minute).
         <b>Modelle, Engines, Chats und Einstellungen bleiben erhalten.</b></p>
         ${busy.length ? `<ul class="small-text">${busy.map(b => `<li>${esc(b)}</li>`).join("")}</ul>` : ""}
         <div class="row gap"><button class="btn primary" id="doUpdateBtn">${u.available ? "Jetzt aktualisieren" : "Trotzdem neu installieren"}</button>
-        <button class="btn" id="cancelUpdateBtn">Abbrechen</button></div>`;
+        <button class="btn" id="cancelUpdateBtn">${asked ? "Später" : "Abbrechen"}</button></div>
+        ${asked ? `<p class="muted small-text">„Später“: Du wirst beim nächsten Start von LocalAI wieder gefragt. Installieren geht
+          auch jederzeit unter <i>Einstellungen &amp; System → LocalAI-Version</i>.</p>` : ""}`;
     }
     $("#modalBody").innerHTML = html;
     const c = $("#cancelUpdateBtn"); if (c) c.addEventListener("click", closeModal);
@@ -1264,8 +1264,24 @@
       } catch (err) { b.disabled = false; toast(err.message, "error"); }
     });
   }
-  $("#updateBtn").addEventListener("click", openUpdateDialog);
-  $("#settingsUpdateBtn").addEventListener("click", openUpdateDialog);
+  $("#settingsUpdateBtn").addEventListener("click", () => openUpdateDialog());
+  // Beim Programmstart: Der Server hat schon nach Updates gesucht. Gibt es eins, einmal pro Start fragen
+  // (nicht bei jedem Neuladen der Seite). Installiert wird nur nach Klick auf „Jetzt aktualisieren“.
+  async function askUpdateOnStart() {
+    let u = null;
+    for (let i = 0; i < 5 && !(u && (u.latest || u.error)); i++) {
+      try { u = await api("/api/selfupdate"); } catch { u = null; }
+      if (!(u && (u.latest || u.error))) await new Promise(r => setTimeout(r, 3000));
+    }
+    if (!u) return;
+    renderVersion(u);
+    if (!u.available || u.dev || !u.latest || S.updating) return;
+    const key = u.boot + ":" + u.latest.sha;
+    if (LS.get("updateAsked", "") === key) return;
+    if (document.querySelector("#modal:not(.hidden)")) return;
+    LS.set("updateAsked", key);
+    openUpdateDialog(u);
+  }
   $("#checkUpdateBtn").addEventListener("click", async () => { const u = await checkUpdate(true); if (u) toast(u.available ? "Neue Version verfügbar!" : u.error ? u.error : "LocalAI ist aktuell.", u.available ? "ok" : u.error ? "error" : ""); });
 
   // Während des Updates: Fortschritt zeigen, auf den neu gestarteten Server warten, Seite neu laden
@@ -1306,8 +1322,7 @@
   pollStatus();
   resumePendingJobs();
   setInterval(pollStatus, 1500);
-  setTimeout(() => checkUpdate(false), 3000);
-  setInterval(() => { if (!S.stopped) checkUpdate(false); }, 30 * 60 * 1000);
+  setTimeout(askUpdateOnStart, 1500);
   setInterval(() => { if (S.tab === "settings" && $("#logAuto").checked && !S.stopped) loadLogs(); }, 2000);
   setInterval(() => { if (S.tab === "models" && !S.stopped && !(S.status && S.status.engine.state === "loading")) loadModels(); }, 15000);
   setInterval(() => { if (S.tab === "models" && S.status && S.status.engine.state === "loading") renderHeader(); }, 1000);
