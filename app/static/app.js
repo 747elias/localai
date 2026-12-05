@@ -39,6 +39,12 @@
     if (s < 3600) return Math.floor(s / 60) + " min " + (s % 60) + " s";
     return Math.floor(s / 3600) + " h " + Math.floor((s % 3600) / 60) + " min";
   }
+  function fmtParams(p, withActive) {
+    if (!p || !p.total) return "";
+    const f = (v) => v < 1 ? Math.round(v * 1000) + "M" : (v >= 10 ? Math.round(v) : (Math.round(v * 10) / 10).toString().replace(".", ",")) + "B";
+    return (p.approx ? "~" : "") + f(p.total) + (withActive !== false && p.active ? " · aktiv " + f(p.active) : "");
+  }
+  function fmtTps(v) { return v == null ? "–" : (v >= 10 ? Math.round(v) : v.toFixed(1).replace(".", ",")); }
   function fmtDate(iso) { if (!iso) return "–"; try { return new Date(iso).toLocaleDateString("de-DE"); } catch { return iso; } }
 
   function toast(msg, type) {
@@ -78,7 +84,7 @@
     $$("#tabs a").forEach(a => a.classList.toggle("active", a.dataset.tab === tab));
     if (tab === "models") loadModels();
     if (tab === "hub") { if (!S.recommendedLoaded) loadRecommended(); if (!S.searchedOnce) doSearch(); }
-    if (tab === "settings") { loadSystem(); loadSettings(); loadLogs(); }
+    if (tab === "settings") { loadSystem(); loadSettings(); loadLogs(); if (S.selfupdate) renderVersion(S.selfupdate); else checkUpdate(false); }
     if (tab === "chat") { renderChatList(); renderMessages(); setTimeout(() => $("#input").focus(), 50); }
     S.tab = tab;
   }
@@ -102,6 +108,7 @@
         updateChatAvailability();
       }
       if (prev && prev.update.running && !st.update.running && S.tab === "settings") loadSystem();
+      if (st.selfupdate && st.selfupdate.running && !S.updating) showUpdateOverlay();
       if (S.tab === "settings") renderUpdate(st.update);
       const b = $("#dlBadge");
       b.textContent = st.downloads_active;
@@ -164,12 +171,89 @@
   function modelPrefs(id) { return LS.get("prefs", {})[id] || {}; }
   function setModelPref(id, k, v) { const p = LS.get("prefs", {}); p[id] = Object.assign(p[id] || {}, { [k]: v }); LS.set("prefs", p); }
 
-  function renderModels(d) {
+  // ---- Werkzeugleiste: Suche, Sortierung, Filter (wird im Browser gespeichert)
+  const MF_DEFAULT = { q: "", sort: "name", format: "", device: "", pmin: "", pmax: "", tps: "", prop: "" };
+  const MF = Object.assign({}, MF_DEFAULT, LS.get("modelFilters", {}));
+  const MF_EL = { q: "#mSearch", sort: "#mSort", format: "#mFormat", device: "#mDevice", pmin: "#mPmin", pmax: "#mPmax", tps: "#mTps", prop: "#mProp" };
+  function syncModelToolbar() { for (const k in MF_EL) $(MF_EL[k]).value = MF[k]; }
+  syncModelToolbar();
+  for (const k in MF_EL) {
+    const el = $(MF_EL[k]);
+    el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () => { MF[k] = el.value; LS.set("modelFilters", MF); if (S.lastModels) renderModels(S.lastModels, true); });
+  }
+  $("#mReset").addEventListener("click", () => { Object.assign(MF, MF_DEFAULT); LS.set("modelFilters", MF); syncModelToolbar(); if (S.lastModels) renderModels(S.lastModels, true); });
+
+  // Ø Tokens/s eines Modells: für ein bestimmtes Gerät (auch mit SSD-Modus) oder das schnellste
+  function modelTps(m, device) {
+    const devs = (m.stats && m.stats.devices) || {};
+    let best = null;
+    for (const [k, v] of Object.entries(devs)) {
+      if (device && k.split("+")[0] !== device) continue;
+      if (best == null || v.tps > best) best = v.tps;
+    }
+    return best;
+  }
+  function filterModels(models, avail) {
+    const q = MF.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const num = (v) => (v === "" || v == null || isNaN(+v)) ? null : +v;
+    const pmin = num(MF.pmin), pmax = num(MF.pmax), tmin = num(MF.tps);
+    let out = models.filter(m => {
+      const hay = (m.name + " " + m.repo + " " + m.quant + " " + (m.architecture || "")).toLowerCase();
+      if (q.some(w => !hay.includes(w))) return false;
+      if (MF.format && m.format !== MF.format) return false;
+      if (MF.device && !m.devices.includes(MF.device)) return false;
+      const pt = m.params && m.params.total;
+      if ((pmin != null || pmax != null) && !pt) return false;
+      if (pmin != null && pt < pmin * 0.97) return false;
+      if (pmax != null && pt > pmax * 1.03) return false;
+      if (tmin != null && tmin > 0) { const t = modelTps(m, MF.device); if (t == null || t < tmin) return false; }
+      const moe = m.moe || (m.params && m.params.moe);
+      if (MF.prop === "moe" && !moe) return false;
+      if (MF.prop === "dense" && moe) return false;
+      if (MF.prop === "vision" && !m.mmproj) return false;
+      if (MF.prop === "fits" && m.ram_light.level === "red") return false;
+      if (MF.prop === "used" && modelTps(m) == null) return false;
+      if (MF.prop === "unused" && m.stats && m.stats.last_used) return false;
+      return true;
+    });
+    const by = {
+      name: (a, b) => a.name.localeCompare(b.name, "de"),
+      size_desc: (a, b) => b.disk - a.disk, size_asc: (a, b) => a.disk - b.disk,
+      params_desc: (a, b) => ((b.params && b.params.total) || -1) - ((a.params && a.params.total) || -1),
+      params_asc: (a, b) => ((a.params && a.params.total) || 1e9) - ((b.params && b.params.total) || 1e9),
+      tps_desc: (a, b) => (modelTps(b, MF.device) ?? -1) - (modelTps(a, MF.device) ?? -1),
+      used: (a, b) => ((b.stats && b.stats.last_used) || 0) - ((a.stats && a.stats.last_used) || 0),
+      added: (a, b) => (b.added || 0) - (a.added || 0),
+    };
+    out.sort(by[MF.sort] || by.name);
+    // geladenes Modell immer zuerst
+    out.sort((a, b) => (b.loaded ? 1 : 0) - (a.loaded ? 1 : 0));
+    return out;
+  }
+
+  function renderDisk(d, models) {
+    const box = $("#diskSummary"), ds = d.disk;
+    if (!ds || !models.length) { box.classList.add("hidden"); return; }
+    box.classList.remove("hidden");
+    const used = ds.disk_total && ds.disk_free != null ? ds.disk_total - ds.disk_free : null;
+    const pctModels = ds.disk_total ? ds.models_total / ds.disk_total * 100 : 0;
+    const pctOther = ds.disk_total && used != null ? Math.max(0, (used - ds.models_total) / ds.disk_total * 100) : 0;
+    box.innerHTML = `<div class="disk-head"><b>Modelle auf der SSD: ${fmtBytes(ds.models_total)}</b>
+        <span class="muted">${models.length} Modell(e)${ds.partial ? ` · davon ${fmtBytes(ds.partial)} unfertige Downloads` : ""}</span>
+        ${ds.disk_free != null ? `<span class="muted">· Laufwerk: ${fmtBytes(ds.disk_free)} frei von ${fmtBytes(ds.disk_total)}</span>` : ""}</div>
+      ${ds.disk_total ? `<div class="disk-bar" title="Blau: Modelle · Grau: andere Dateien · Rest: frei"><div class="dm" style="width:${pctModels.toFixed(2)}%"></div><div class="do" style="width:${pctOther.toFixed(2)}%"></div></div>` : ""}`;
+  }
+
+  function renderModels(d, force) {
+    S.lastModels = d;
     const list = $("#modelsList");
-    const models = d.models;
-    $("#modelsEmpty").classList.toggle("hidden", models.length > 0);
-    const total = models.reduce((a, m) => a + m.size, 0);
-    $("#modelsSummary").textContent = models.length ? `${models.length} Modell(e), ${fmtBytes(total)} · frei für Modelle: ~${fmtBytes(d.ram_available_for_model)} RAM` : "";
+    const all = d.models;
+    $("#modelsEmpty").classList.toggle("hidden", all.length > 0);
+    $("#modelsToolbar").classList.toggle("hidden", all.length < 2);
+    renderDisk(d, all);
+    const models = all.length < 2 ? all : filterModels(all, d.availability);
+    const shown = models.length === all.length ? `${all.length} Modell(e)` : `zeige ${models.length} von ${all.length} Modellen`;
+    $("#modelsSummary").textContent = all.length ? `${shown} · frei für Modelle: ~${fmtBytes(d.ram_available_for_model)} RAM` : "";
     const un = $("#unsupportedNote");
     if (d.unsupported && d.unsupported.length) {
       un.textContent = "Nicht unterstützte OpenVINO-Ordner (keine openvino_model.xml, z. B. Bildmodelle): " + d.unsupported.join(", ");
@@ -177,10 +261,11 @@
     } else un.classList.add("hidden");
 
     // Offene Eingaben nicht zerstören: nur neu rendern, wenn kein Element fokussiert ist
-    if (list.contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;
+    if (!force && list.contains(document.activeElement) && ["SELECT", "INPUT"].includes(document.activeElement.tagName)) return;
     const st = S.status ? S.status.engine : {};
     list.innerHTML = "";
     for (const m of models) list.appendChild(modelCard(m, st, d.availability[m.format]));
+    if (all.length && !models.length) list.innerHTML = `<div class="empty small"><p>Kein Modell passt zu Suche/Filter.</p></div>`;
   }
 
   function modelCard(m, st, avail) {
@@ -192,7 +277,8 @@
     const devices = m.devices;
     let device = prefs.device;
     if (!device || !devices.includes(device) || (avail[device] && !avail[device].available)) {
-      device = devices.find(x => avail[x] && avail[x].available) || "CPU";
+      // Standard: immer die GPU, wenn sie verfügbar ist
+      device = ["GPU", ...devices].find(x => devices.includes(x) && avail[x] && avail[x].available) || "CPU";
     }
     const maxCtx = m.context_max || 131072;
     const ctxOpts = CTX_OPTIONS.filter(c => c <= Math.max(maxCtx, 2048));
@@ -216,7 +302,8 @@
       <div class="tags">
         <span class="tag fmt-${m.format}">${m.format === "gguf" ? "GGUF" : "OpenVINO"}</span>
         <span class="tag">${esc(m.quant)}</span>
-        <span class="tag">${fmtBytes(m.size)}</span>
+        ${m.params ? `<span class="tag" title="Parameter (B = Milliarden)${m.params.approx ? " – geschätzt" : ""}">${fmtParams(m.params)}</span>` : ""}
+        <span class="tag" title="Belegt auf der SSD${m.mmproj ? " (inkl. mmproj-Datei)" : ""}">💾 ${fmtBytes(m.disk || m.size)}</span>
         ${m.mmproj ? '<span class="tag good" title="Bildverständnis über mmproj-Datei">Bilder (mmproj)</span>' : ""}
         ${m.moe ? '<span class="tag" title="Mixture of Experts: pro Wort wird nur ein kleiner Teil des Modells gebraucht – ideal für den SSD-Modus">MoE</span>' : ""}
         ${m.context_max ? `<span class="tag">max. Kontext ${fmtNum(m.context_max)}</span>` : ""}
@@ -240,8 +327,10 @@
         </div>
         <div class="ssd-slot"></div>
       </div>
+      <div class="mstats"></div>
       <div class="reasons"></div>
       <div class="errslot"></div>`;
+    renderStats(card, m);
 
     const devSel = $(".dev", card), ctxSel = $(".ctx", card), extra = $(".extra", card), reasons = $(".reasons", card);
     const unavailable = devices.filter(x => avail[x] && !avail[x].available).map(x => `${x}: ${avail[x].reason}`);
@@ -320,7 +409,7 @@
         if (on && est) { light.className = "light ram-light " + (cls === "good" ? "green" : cls === "warn" ? "yellow" : "red"); light.textContent = "SSD-Modus: " + est.label; }
         else { light.className = "light ram-light " + m.ram_light.level; light.textContent = m.ram_light.text; }
       }
-      $(".ssd-on", slot).addEventListener("change", (ev) => { setModelPref(m.id, "ssd", ev.target.checked); if (ev.target.checked && devSel.value === "GPU" && !m.moe) { devSel.value = "CPU"; setModelPref(m.id, "device", "CPU"); } renderExtra(); });
+      $(".ssd-on", slot).addEventListener("change", (ev) => { setModelPref(m.id, "ssd", ev.target.checked); renderExtra(); });
       const bind = (sel, key, fn) => { const el = $(sel, slot); if (el) el.addEventListener("change", () => { setModelPref(m.id, key, fn(el)); if (key === "ssd_cpumoe" || key === "ssd_kv") renderExtra(); }); };
       bind(".s-kv", "ssd_kv", el => el.checked); bind(".s-batch", "ssd_batch", el => el.checked);
       bind(".s-warm", "ssd_warmup", el => el.checked); bind(".s-moe", "ssd_cpumoe", el => el.checked);
@@ -369,11 +458,28 @@
   }
   $("#refreshModelsBtn").addEventListener("click", loadModels);
 
+  // Gemessene Geschwindigkeit pro Gerät (Durchschnitt aller Antworten, wird mit jeder Antwort genauer)
+  const DEV_LABEL = (k) => k.replace("+SSD", " (SSD-Modus)");
+  function renderStats(card, m) {
+    const box = $(".mstats", card), st = m.stats || {};
+    const devs = Object.entries(st.devices || {}).sort((a, b) => b[1].tps - a[1].tps);
+    const used = st.last_used ? `zuletzt benutzt: ${new Date(st.last_used * 1000).toLocaleDateString("de-DE")}` : "noch nie benutzt";
+    if (!devs.length) { box.innerHTML = `<span class="muted small-text">⚡ Noch keine Messung – die Geschwindigkeit wird bei jeder Chat-Antwort gemessen · ${used}</span>`; return; }
+    box.innerHTML = devs.map(([k, v]) => `<span class="tps-pill" title="Durchschnitt aus ${v.n} Antwort(en) / ${fmtNum(v.tokens)} Tokens${v.tps_last ? ` · letzte Antwort: ${fmtTps(v.tps_last)} Tokens/s` : ""}${v.ptps_last ? ` · Prompt einlesen: ${fmtTps(v.ptps_last)} Tokens/s` : ""}">⚡ Ø <b>${fmtTps(v.tps)}</b> Tokens/s auf ${esc(DEV_LABEL(k))}
+        <span class="muted">· ${v.n} Antwort${v.n === 1 ? "" : "en"}${v.ttft != null ? ` · ${v.ttft.toFixed(1).replace(".", ",")} s bis 1. Token` : ""}</span></span>`).join("") +
+      `<span class="muted small-text">${used}</span> <a href="#" class="small-text reset-stats">Messung zurücksetzen</a>`;
+    $(".reset-stats", box).addEventListener("click", async (ev) => {
+      ev.preventDefault();
+      if (!confirmBox(`Gemessene Geschwindigkeit von „${m.name}“ zurücksetzen?`)) return;
+      try { await api("/api/models/stats/reset", { body: { id: m.id } }); loadModels(); } catch (e) { toast(e.message, "error"); }
+    });
+  }
+
   // ------------------------------------------------------------------ Hugging Face
   $$("#hubKind .subtab").forEach(b => b.addEventListener("click", () => {
     S.hubKind = b.dataset.kind;
     $$("#hubKind .subtab").forEach(x => x.classList.toggle("active", x === b));
-    renderRecommended(); doSearch();
+    renderRecommended(); syncHubFilters(); doSearch();
   }));
 
   async function loadRecommended() {
@@ -459,27 +565,113 @@
       openRepo(v.id, el.dataset.kind, "Q4_K_M", null, back);
     }));
   }
-  $("#sortSelect").addEventListener("change", doSearch);
+  // ---- Suche mit Filtern (werden im Browser gespeichert, je Format GGUF/OpenVINO gleich)
+  const HF_DEFAULT = { type: "chat", pmin: "", pmax: "", arch: "", fit: "", trusted: "", author: "", license: "", min_ctx: "0", days: "0", min_dl: "0", ungated: false, npu: false };
+  const HF_F = Object.assign({}, HF_DEFAULT, LS.get("hubFilters", {}));
+  const HF_EL = { pmin: "#fPmin", pmax: "#fPmax", arch: "#fArch", fit: "#fFit", trusted: "#fTrusted", author: "#fAuthor", license: "#fLicense", min_ctx: "#fCtx", days: "#fDays", min_dl: "#fDl", ungated: "#fUngated", npu: "#fNpu" };
+  const TYPES = [["chat", "Chat (Text + Bild → Text)"], ["text", "Text → Text"], ["vision", "Bild + Text → Text"], ["t2i", "Text → Bild"], ["i2i", "Bild → Bild"], ["video", "Video"], ["asr", "Sprache → Text"], ["tts", "Text → Sprache"], ["embed", "Einbettungen / Suche"], ["all", "Alle Typen"]];
+  const P_CHIPS = [["", "4", "bis 4B"], ["4", "9", "4–9B"], ["9", "16", "9–16B"], ["16", "40", "16–40B"], ["40", "", "über 40B"]];
+  const AUTHORS = { gguf: ["unsloth", "bartowski", "ggml-org", "lmstudio-community", "mradermacher", "Qwen", "google", "microsoft", "mistralai"], openvino: ["OpenVINO", "Intel", "llmware", "FluidInference"] };
+  S.sort = $("#sortSelect").value = LS.get("hubSort", "downloads");
+  let searchTimer = null, searchSeq = 0;
+  const searchSoon = (ms) => { clearTimeout(searchTimer); searchTimer = setTimeout(doSearch, ms == null ? 350 : ms); };
 
-  async function doSearch() {
+  function syncHubFilters() {
+    for (const k in HF_EL) { const el = $(HF_EL[k]); if (el.type === "checkbox") el.checked = !!HF_F[k]; else el.value = HF_F[k]; }
+    $("#typeChips").innerHTML = TYPES.map(([k, l]) => `<button type="button" class="chip ${HF_F.type === k ? "active" : ""}" data-type="${k}">${l}</button>`).join("");
+    $$("#typeChips .chip").forEach(b => b.addEventListener("click", () => { HF_F.type = b.dataset.type; saveHub(); syncHubFilters(); searchSoon(0); }));
+    $("#pChips").innerHTML = P_CHIPS.map(([a, b, l], i) => `<button type="button" class="chip ${HF_F.pmin === a && HF_F.pmax === b ? "active" : ""}" data-i="${i}">${l}</button>`).join("");
+    $$("#pChips .chip").forEach(b => b.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      const [a, c] = P_CHIPS[+b.dataset.i];
+      if (HF_F.pmin === a && HF_F.pmax === c) { HF_F.pmin = ""; HF_F.pmax = ""; } else { HF_F.pmin = a; HF_F.pmax = c; }
+      saveHub(); syncHubFilters(); searchSoon(0);
+    }));
+    const ov = S.hubKind === "openvino";
+    $$(".gguf-only").forEach(e => e.classList.toggle("hidden", ov));
+    $$(".ov-only").forEach(e => e.classList.toggle("hidden", !ov));
+    $("#authorList").innerHTML = AUTHORS[S.hubKind].map(a => `<option value="${a}">`).join("");
+    const n = activeHubFilters().length;
+    $("#filterCount").textContent = n; $("#filterCount").classList.toggle("hidden", !n);
+  }
+  function activeHubFilters() {
+    const ov = S.hubKind === "openvino";
+    return Object.keys(HF_EL).filter(k => {
+      if (k === "min_ctx" && ov) return false;
+      if (k === "npu" && !ov) return false;
+      const v = HF_F[k];
+      return v !== HF_DEFAULT[k] && v !== "" && v !== false;
+    });
+  }
+  function saveHub() { LS.set("hubFilters", HF_F); }
+  for (const k in HF_EL) {
+    const el = $(HF_EL[k]);
+    el.addEventListener(el.type === "checkbox" || el.tagName === "SELECT" ? "change" : "input", () => {
+      HF_F[k] = el.type === "checkbox" ? el.checked : el.value; saveHub(); syncHubFilters();
+      searchSoon(el.tagName === "INPUT" && el.type !== "checkbox" ? 700 : 0);
+    });
+  }
+  $("#filterToggle").addEventListener("click", () => { const p = $("#filterPanel"); p.classList.toggle("hidden"); LS.set("hubFilterOpen", !p.classList.contains("hidden")); });
+  if (LS.get("hubFilterOpen", false)) $("#filterPanel").classList.remove("hidden");
+  $("#fReset").addEventListener("click", () => { Object.assign(HF_F, HF_DEFAULT); saveHub(); syncHubFilters(); searchSoon(0); });
+  $("#sortSelect").addEventListener("change", () => { S.sort = $("#sortSelect").value; LS.set("hubSort", S.sort); searchSoon(0); });
+  syncHubFilters();
+
+  function searchUrl(cursor) {
+    const kind = S.hubKind, ov = kind === "openvino";
+    const qs = new URLSearchParams({ q: $("#searchInput").value.trim(), kind, sort: S.sort, type: HF_F.type });
+    for (const k of activeHubFilters()) qs.set(k, HF_F[k] === true ? "true" : HF_F[k]);
+    if (ov) qs.delete("min_ctx");
+    if (cursor) qs.set("cursor", cursor);
+    return "/api/hf/search?" + qs.toString();
+  }
+
+  function resultHtml(r, i) {
+    const p = r.params;
+    const fit = r.fit ? `<span class="light ${r.fit.level}" title="Geschätzt für ${esc(r.est_quant)}: ca. ${fmtBytes(r.est_size)}">${esc(r.est_quant)} ≈ ${fmtBytes(r.est_size)} · ${esc(r.fit.text)}</span>` : "";
+    const ssd = r.ssd && r.fit && r.fit.level === "red" ? `<span class="tag ${r.ssd.speed === "ok" ? "good" : r.ssd.speed === "slow" ? "warn" : "bad"}" title="Geschätzte Geschwindigkeit im SSD-Modus">SSD-Modus: ~${fmtTps(r.ssd.tps)} Tokens/s</span>` : "";
+    return `<div class="result" data-i="${i}">
+      <div class="name">${esc(r.id)}</div>
+      ${p ? `<span class="tag strong" title="Parameter (B = Milliarden)${p.approx ? " – geschätzt" : ""}">${fmtParams(p)}</span>` : ""}
+      ${r.moe ? '<span class="tag" title="Mixture of Experts: pro Wort rechnet nur ein Teil des Modells – schnell und gut für den SSD-Modus">MoE</span>' : ""}
+      <span class="tag ${r.chat_ok ? "" : "bad"}" title="${r.chat_ok ? "Im Chat nutzbar" : "Kein Chatmodell – kann mit LocalAI nicht im Chat genutzt werden"}">${esc(r.type_label)}${r.chat_ok ? "" : " · nicht im Chat nutzbar"}</span>
+      ${r.ctx ? `<span class="tag" title="Maximale Kontextlänge">${r.ctx >= 1000000 ? Math.round(r.ctx / 1048576) + "M" : Math.round(r.ctx / 1024) + "k"} Kontext</span>` : ""}
+      ${r.license ? `<span class="tag" title="Lizenz">${esc(r.license)}</span>` : ""}
+      ${r.trusted ? '<span class="tag good" title="Bekannter Anbieter">bekannt</span>' : ""}
+      ${r.gated ? '<span class="tag warn" title="Zugang auf huggingface.co anfordern + Token eintragen">zugangsbeschränkt</span>' : ""}
+      ${r.npu_hint ? '<span class="tag good">NPU</span>' : ""}
+      ${fit}${ssd}
+      <span class="meta">⬇ ${fmtNum(r.downloads)}</span><span class="meta">♥ ${fmtNum(r.likes)}</span>
+      <span class="meta" title="Zuletzt aktualisiert">${fmtDate(r.lastModified)}</span>
+    </div>`;
+  }
+
+  async function doSearch(more) {
     S.searchedOnce = true;
-    const q = $("#searchInput").value, sort = $("#sortSelect").value, kind = S.hubKind;
+    const seq = ++searchSeq, kind = S.hubKind;
+    const cursor = more === true ? S.searchNext : null;
+    if (!cursor) { S.searchResults = []; $("#searchResults").innerHTML = ""; }
+    $("#moreBtn").classList.add("hidden");
     $("#searchStatus").innerHTML = '<span class="spinner"></span> Suche …';
     try {
-      const d = await api(`/api/hf/search?q=${encodeURIComponent(q)}&kind=${kind}&sort=${sort}`);
-      $("#searchStatus").textContent = d.results.length ? `${d.results.length} Treffer${q ? "" : " (beliebteste)"}` : "Keine Treffer.";
-      $("#searchResults").innerHTML = d.results.map((r, i) => `
-        <div class="result" data-i="${i}">
-          <div class="name">${esc(r.id)}</div>
-          ${r.gated ? '<span class="tag warn" title="Zugang auf huggingface.co anfordern + Token eintragen">zugangsbeschränkt</span>' : ""}
-          ${r.npu_hint ? '<span class="tag good">NPU</span>' : ""}
-          ${r.pipeline && r.pipeline !== "text-generation" ? `<span class="tag">${esc(r.pipeline)}</span>` : ""}
-          <span class="meta">⬇ ${fmtNum(r.downloads)}</span><span class="meta">♥ ${fmtNum(r.likes)}</span>
-          <span class="meta">${fmtDate(r.lastModified)}</span>
-        </div>`).join("");
-      $$(".result", $("#searchResults")).forEach(el => el.addEventListener("click", () => openRepo(d.results[+el.dataset.i].id, kind)));
-    } catch (e) { $("#searchStatus").textContent = e.message; $("#searchResults").innerHTML = ""; }
+      const d = await api(searchUrl(cursor));
+      if (seq !== searchSeq) return;  // inzwischen neue Suche gestartet
+      const seen = new Set(S.searchResults.map(r => r.id));
+      S.searchResults = S.searchResults.concat(d.results.filter(r => !seen.has(r.id)));
+      S.searchNext = d.next;
+      const n = S.searchResults.length, f = activeHubFilters().length;
+      $("#searchStatus").textContent = n ? `${n} Treffer${f ? ` (${f} Filter aktiv, ${fmtNum(d.scanned)} Modelle geprüft)` : ""}${d.next ? " – weitere mit „Weitere Treffer laden“" : ""}`
+        : `Keine Treffer${f ? " – Filter lockern oder „Weitere Treffer laden“" : "."}`;
+      $("#searchResults").innerHTML = S.searchResults.map(resultHtml).join("");
+      $$(".result", $("#searchResults")).forEach(el => el.addEventListener("click", () => {
+        const r = S.searchResults[+el.dataset.i];
+        if (!r.chat_ok && !confirmBox(`„${r.id}“ ist kein Chatmodell (${r.type_label}) und kann in LocalAI nicht im Chat genutzt werden.\n\nTrotzdem die Dateien ansehen?`)) return;
+        openRepo(r.id, kind);
+      }));
+      $("#moreBtn").classList.toggle("hidden", !d.next);
+    } catch (e) { if (seq === searchSeq) { $("#searchStatus").textContent = e.message; } }
   }
+  $("#moreBtn").addEventListener("click", () => doSearch(true));
 
   function openModal(title, html) { $("#modalTitle").textContent = title; $("#modalBody").innerHTML = html; $("#modal").classList.remove("hidden"); }
   function closeModal() { $("#modal").classList.add("hidden"); }
@@ -958,11 +1150,105 @@
   }
   $("#logSource").addEventListener("change", () => { $("#logView").scrollTop = 1e9; loadLogs().then(() => ($("#logView").scrollTop = 1e9)); });
 
+  // ------------------------------------------------------------------ LocalAI-Update (von GitHub)
+  function fmtVersion(v) {
+    if (!v || !v.sha) return "unbekannt";
+    const d = v.date ? new Date(v.date).toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "short" }) : "";
+    return `${esc(v.sha.slice(0, 7))}${d ? " vom " + esc(d) : ""}${v.message ? ` <span class="muted">– ${esc(v.message)}</span>` : ""}`;
+  }
+  function renderVersion(u) {
+    S.selfupdate = u;
+    $("#updateDot").classList.toggle("hidden", !u.available);
+    $("#updateBtn").title = u.available ? "Neue Version verfügbar – klicken zum Aktualisieren" : "LocalAI auf die neueste Version aktualisieren";
+    $("#updateBtn").classList.toggle("has-update", !!u.available);
+    const vi = $("#versionInfo");
+    if (vi) vi.innerHTML = `<div class="k">Installiert</div><div class="v">${fmtVersion(u.current)}</div>
+      <div class="k">Neueste</div><div class="v">${u.latest ? fmtVersion(u.latest) : `<span style="color:var(--yellow)">${esc(u.error || "unbekannt")}</span>`}</div>
+      <div class="k">Status</div><div class="v">${u.available ? '<b style="color:var(--green)">Update verfügbar</b>' : u.latest ? "Aktuell" : "–"}</div>`;
+  }
+  async function checkUpdate(force) {
+    try { const u = await api("/api/selfupdate" + (force ? "?force=true" : "")); renderVersion(u); return u; }
+    catch (e) { if (force) toast(e.message, "error"); return null; }
+  }
+  async function openUpdateDialog() {
+    openModal("LocalAI aktualisieren", '<span class="spinner"></span> Suche nach der neuesten Version …');
+    const u = await checkUpdate(true);
+    if (!u) { $("#modalBody").innerHTML = '<div class="note err">Keine Verbindung zum LocalAI-Server.</div>'; return; }
+    const e = S.status && S.status.engine;
+    const busy = [];
+    if (S.generating) busy.push("Eine laufende Chat-Antwort wird abgebrochen.");
+    if (e && e.state !== "idle") busy.push("Das geladene Modell wird entladen (danach einfach neu laden).");
+    if (S.status && S.status.downloads_active) busy.push("Laufende Downloads werden unterbrochen und laufen nach dem Neustart automatisch weiter.");
+    let html = `<div class="kv"><div class="k">Installiert</div><div class="v">${fmtVersion(u.current)}</div>
+      <div class="k">Neueste</div><div class="v">${u.latest ? fmtVersion(u.latest) : "–"}</div></div>`;
+    if (u.error) html += `<div class="note err">${esc(u.error)}</div>`;
+    if (u.dev) html += `<div class="note warn">Dieser Ordner ist ein Git-Arbeitsordner (Entwicklung). Bitte mit „git pull“ aktualisieren.</div>`;
+    else if (u.latest) {
+      if (u.available) {
+        html += `<div class="note"><b>Neue Version verfügbar.</b>${u.changes && u.changes.length ? `<ul class="changes">${u.changes.map(c => `<li>${esc(c.message)}</li>`).join("")}</ul>` : ""}</div>`;
+      } else html += `<div class="note good-note">LocalAI ist auf dem neuesten Stand.</div>`;
+      html += `<p class="small-text">Das Update ersetzt nur die Programmdateien und startet LocalAI neu (dauert meist unter einer Minute).
+        <b>Modelle, Engines, Chats und Einstellungen bleiben erhalten.</b></p>
+        ${busy.length ? `<ul class="small-text">${busy.map(b => `<li>${esc(b)}</li>`).join("")}</ul>` : ""}
+        <div class="row gap"><button class="btn primary" id="doUpdateBtn">${u.available ? "Jetzt aktualisieren" : "Trotzdem neu installieren"}</button>
+        <button class="btn" id="cancelUpdateBtn">Abbrechen</button></div>`;
+    }
+    $("#modalBody").innerHTML = html;
+    const c = $("#cancelUpdateBtn"); if (c) c.addEventListener("click", closeModal);
+    const b = $("#doUpdateBtn");
+    if (b) b.addEventListener("click", async () => {
+      b.disabled = true;
+      try {
+        const r = await api("/api/selfupdate/apply", { body: { force: !u.available } });
+        if (!r.started) { toast(r.message || "Bereits aktuell.", "ok"); closeModal(); return; }
+        closeModal(); showUpdateOverlay();
+      } catch (err) { b.disabled = false; toast(err.message, "error"); }
+    });
+  }
+  $("#updateBtn").addEventListener("click", openUpdateDialog);
+  $("#settingsUpdateBtn").addEventListener("click", openUpdateDialog);
+  $("#checkUpdateBtn").addEventListener("click", async () => { const u = await checkUpdate(true); if (u) toast(u.available ? "Neue Version verfügbar!" : u.error ? u.error : "LocalAI ist aktuell.", u.available ? "ok" : u.error ? "error" : ""); });
+
+  // Während des Updates: Fortschritt zeigen, auf den neu gestarteten Server warten, Seite neu laden
+  async function showUpdateOverlay() {
+    if (S.updating) return;
+    S.updating = true;
+    $("#updateOverlay").classList.remove("hidden");
+    let oldPid = null;
+    try { oldPid = (await (await fetch("/api/health")).json()).pid; } catch { /* */ }
+    const t0 = Date.now();
+    let sawDown = false;
+    for (;;) {
+      await new Promise(r => setTimeout(r, 1000));
+      try {
+        const st = await (await fetch("/api/status", { cache: "no-store" })).json();
+        const su = st.selfupdate || {};
+        const h = await (await fetch("/api/health", { cache: "no-store" })).json();
+        if ((sawDown || h.pid !== oldPid) && !su.running) { $("#updateStep").textContent = "Fertig – lade neu …"; setTimeout(() => location.reload(), 600); return; }
+        if (su.error) {
+          $("#updateOverlay").classList.add("hidden"); S.updating = false;
+          toast("Update fehlgeschlagen: " + su.error, "error"); return;
+        }
+        $("#updateStep").textContent = su.step || "…";
+        const pr = $("#updateProg");
+        pr.classList.toggle("hidden", su.progress == null);
+        if (su.progress != null) pr.firstElementChild.style.width = (su.progress * 100).toFixed(1) + "%";
+      } catch {
+        sawDown = true;
+        $("#updateStep").textContent = "LocalAI startet neu …";
+        $("#updateProg").classList.add("hidden");
+      }
+      if (Date.now() - t0 > 120000) $("#updateHint").innerHTML = `Dauert ungewöhnlich lange. Falls LocalAI nicht von selbst startet: <b>${esc(START())}</b> ausführen.`;
+    }
+  }
+
   // ------------------------------------------------------------------ Start
   showTab();
   pollStatus();
   resumePendingJobs();
   setInterval(pollStatus, 1500);
+  setTimeout(() => checkUpdate(false), 3000);
+  setInterval(() => { if (!S.stopped) checkUpdate(false); }, 30 * 60 * 1000);
   setInterval(() => { if (S.tab === "settings" && $("#logAuto").checked && !S.stopped) loadLogs(); }, 2000);
   setInterval(() => { if (S.tab === "models" && !S.stopped && !(S.status && S.status.engine.state === "loading")) loadModels(); }, 15000);
   setInterval(() => { if (S.tab === "models" && S.status && S.status.engine.state === "loading") renderHeader(); }, 1000);

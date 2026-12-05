@@ -9,7 +9,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from .paths import GGUF_DIR, OV_DIR
+from .paths import GGUF_DIR, MODELS_DIR, OV_DIR
 
 log = logging.getLogger("localai.models")
 
@@ -50,7 +50,7 @@ _meta_cache: dict[tuple[str, float], dict[str, Any]] = {}
 
 
 def gguf_metadata(path: Path) -> dict[str, Any]:
-    """Wichtige Metadaten aus dem GGUF-Header lesen (Architektur, Layer, Kontext)."""
+    """Wichtige Metadaten aus dem GGUF-Header lesen (Architektur, Layer, Kontext, Parameterzahl)."""
     try:
         key = (str(path), path.stat().st_mtime)
     except OSError:
@@ -58,8 +58,10 @@ def gguf_metadata(path: Path) -> dict[str, Any]:
     if key in _meta_cache:
         return _meta_cache[key]
     wanted_suffix = (".block_count", ".context_length", "general.architecture", "general.name",
-                     "general.size_label", ".expert_count", ".expert_used_count")
+                     "general.size_label", ".expert_count", ".expert_used_count", "general.type")
     out: dict[str, Any] = {}
+    n_params = n_expert = 0
+    tensors_ok = False
     try:
         with open(path, "rb") as f:
             if f.read(4) != b"GGUF":
@@ -67,7 +69,7 @@ def gguf_metadata(path: Path) -> dict[str, Any]:
             version = struct.unpack("<I", f.read(4))[0]
             if version < 2:
                 return {}
-            _tensors, kv_count = struct.unpack("<QQ", f.read(16))
+            n_tensors, kv_count = struct.unpack("<QQ", f.read(16))
 
             def read_str() -> str:
                 (n,) = struct.unpack("<Q", f.read(8))
@@ -99,20 +101,102 @@ def gguf_metadata(path: Path) -> dict[str, Any]:
                 v = read_val(t)
                 if k.endswith(wanted_suffix):
                     out[k] = v
+            # Tensor-Liste: Parameter zählen (Experten-Tensoren getrennt, für "aktive Parameter" bei MoE)
+            for _ in range(min(n_tensors, 1_000_000)):
+                name = read_str()
+                (nd,) = struct.unpack("<I", f.read(4))
+                dims = struct.unpack(f"<{nd}Q", f.read(8 * nd)) if nd else ()
+                f.seek(12, 1)  # Typ (u32) + Offset (u64)
+                cnt = 1
+                for d in dims:
+                    cnt *= d
+                n_params += cnt
+                if "_exps" in name:
+                    n_expert += cnt
+            tensors_ok = True
     except Exception as exc:  # noqa: BLE001
         log.debug("GGUF-Metadaten nicht lesbar (%s): %s", path, exc)
     arch = out.get("general.architecture", "")
     res = {
         "architecture": arch,
         "name": out.get("general.name", ""),
+        "type": out.get("general.type", ""),
         "size_label": out.get("general.size_label", ""),
         "block_count": out.get(f"{arch}.block_count"),
         "context_length": out.get(f"{arch}.context_length"),
         "expert_count": out.get(f"{arch}.expert_count"),
         "expert_used_count": out.get(f"{arch}.expert_used_count"),
+        "n_params": n_params if tensors_ok else None,
+        "n_expert_params": n_expert if tensors_ok else None,
     }
     _meta_cache[key] = res
     return res
+
+
+# --------------------------------------------------------------------------- Parameterzahl
+_P_MOE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)B[-_.]?A(\d+(?:\.\d+)?)B(?![A-Za-z0-9])", re.I)
+_P_MIX = re.compile(r"(?<![A-Za-z0-9.])(\d+)x(\d+(?:\.\d+)?)B(?![A-Za-z0-9])", re.I)
+_P_ONE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)([BM])(?![A-Za-z0-9])", re.I)
+
+
+# Bekannte Modelle ohne Grösse im Namen
+_KNOWN_PARAMS = ((re.compile(r"phi-?3(\.5)?-mini|phi-?4-mini", re.I), 3.8), (re.compile(r"phi-?3(\.5)?-medium", re.I), 14.0),
+                 (re.compile(r"phi-?4(?![\w.-]*mini)(?!\d)", re.I), 14.7), (re.compile(r"phi-?3(\.5)?-small", re.I), 7.4))
+_P_EFF = re.compile(r"(?<![A-Za-z0-9.])E(\d+(?:\.\d+)?)B(?![A-Za-z0-9])")  # Gemma 3n/4 "E2B" (effektiv)
+
+
+def params_from_name(name: str) -> dict[str, Any] | None:
+    """Parameterzahl (in Milliarden) aus dem Namen lesen, z. B. 'Qwen3-30B-A3B' -> 30 / aktiv 3."""
+    name = name or ""
+    m = _P_MOE.search(name)
+    if m:
+        return {"total": float(m.group(1)), "active": float(m.group(2)), "moe": True, "approx": False}
+    m = _P_MIX.search(name)
+    if m:
+        n, e = int(m.group(1)), float(m.group(2))
+        # z. B. Mixtral 8x7B: geteilte Attention -> real ca. 47B gesamt, 13B aktiv
+        return {"total": round(n * e * 0.83, 1), "active": round(2 * e * 0.93, 1), "moe": True, "approx": True}
+    for m in _P_ONE.finditer(name):
+        v = float(m.group(1)) / (1000 if m.group(2).upper() == "M" else 1)
+        if 0.01 <= v <= 3000:
+            return {"total": v, "active": None, "moe": False, "approx": False}
+    m = _P_EFF.search(name)
+    if m:
+        return {"total": float(m.group(1)), "active": None, "moe": False, "approx": True}
+    for rx, v in _KNOWN_PARAMS:
+        if rx.search(name):
+            return {"total": v, "active": None, "moe": False, "approx": True}
+    return None
+
+
+def params_from_config(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """Parameterzahl grob aus der config.json eines Transformers-Modells schätzen (OpenVINO)."""
+    c = cfg.get("text_config") or cfg
+    try:
+        h = int(c["hidden_size"])
+        layers = int(c["num_hidden_layers"])
+        vocab = int(c.get("vocab_size") or cfg.get("vocab_size") or 32000)
+        heads = int(c.get("num_attention_heads") or max(1, h // 128))
+        kv = int(c.get("num_key_value_heads") or heads)
+        hd = int(c.get("head_dim") or h // heads)
+        inter = int(c.get("intermediate_size") or 4 * h)
+    except (KeyError, TypeError, ValueError):
+        return None
+    attn = h * heads * hd * 2 + h * kv * hd * 2
+    n_exp = int(c.get("num_experts") or c.get("num_local_experts") or c.get("n_routed_experts") or 0)
+    used = int(c.get("num_experts_per_tok") or c.get("num_experts_per_token") or 0)
+    if n_exp and used:
+        mi = int(c.get("moe_intermediate_size") or inter)
+        shared = 3 * h * int(c.get("shared_expert_intermediate_size") or 0)
+        mlp_total = n_exp * 3 * h * mi + shared
+        mlp_active = used * 3 * h * mi + shared
+    else:
+        mlp_total = mlp_active = 3 * h * inter
+    emb = vocab * h * (1 if cfg.get("tie_word_embeddings", c.get("tie_word_embeddings", False)) else 2)
+    total = (layers * (attn + mlp_total) + emb) / 1e9
+    active = (layers * (attn + mlp_active) + emb) / 1e9
+    return {"total": round(total, 2), "active": round(active, 2) if n_exp and used else None,
+            "moe": bool(n_exp and used), "approx": True}
 
 
 # --------------------------------------------------------------------------- OpenVINO-Metadaten
@@ -232,6 +316,17 @@ def scan() -> list[dict[str, Any]]:
             size = sum(p.stat().st_size for p in parts)
             meta = gguf_metadata(first)
             name = m.group("base") if m else first.stem
+            # Parameter über alle Teildateien zählen (jede Teildatei hat ihre eigene Tensor-Liste)
+            metas = [meta] + [gguf_metadata(x) for x in parts[1:]]
+            pinfo = None
+            if all(x.get("n_params") for x in metas):
+                total = sum(x["n_params"] for x in metas)
+                exp = sum(x.get("n_expert_params") or 0 for x in metas)
+                ec, eu = meta.get("expert_count"), meta.get("expert_used_count")
+                active = (total - exp + exp * eu / ec) if exp and ec and eu else None
+                pinfo = {"total": round(total / 1e9, 2), "active": round(active / 1e9, 2) if active else None,
+                         "moe": bool(active), "approx": False}
+            pinfo = pinfo or params_from_name(name) or params_from_name(repo)
             # mmproj im selben Ordner (oder im Repo-Ordner) bevorzugen
             mp = [x for x in mmprojs if x.parent == first.parent] or mmprojs
             mp.sort(key=lambda x: (0 if "f16" in x.name.lower() else 1, x.name))
@@ -255,6 +350,9 @@ def scan() -> list[dict[str, Any]]:
                 "experts": meta.get("expert_count"),
                 "experts_used": meta.get("expert_used_count"),
                 "devices": ["CPU", "GPU"],
+                "params": pinfo,
+                "disk": size + (mp[0].stat().st_size if mp else 0),
+                "added": max(p.stat().st_mtime for p in parts),
             })
 
     # ---- OpenVINO (jeder Ordner mit openvino_model.xml)
@@ -273,11 +371,13 @@ def scan() -> list[dict[str, Any]]:
                 "max_position_embeddings")
             arch = (cfg.get("architectures") or [""])[0]
         except (OSError, ValueError):
-            arch = ""
+            arch, cfg = "", {}
+        name = _repo_label(top, OV_DIR).split("/")[-1] if folder == top else folder.name
+        size = _dir_size(folder)
         models.append({
             "id": "openvino:" + folder.relative_to(OV_DIR).as_posix(),
             "format": "openvino",
-            "name": _repo_label(top, OV_DIR).split("/")[-1] if folder == top else folder.name,
+            "name": name,
             "repo": _repo_label(top, OV_DIR),
             "path": str(folder),
             "folder": str(top),
@@ -289,7 +389,11 @@ def scan() -> list[dict[str, Any]]:
             "group_size": q["group_size"],
             "npu": q["npu"],
             "npu_text": NPU_TEXT[q["npu"]],
-            "size": _dir_size(folder),
+            "size": size,
+            "disk": size,
+            "added": xml.stat().st_mtime,
+            "params": params_from_name(name) or params_from_name(_repo_label(top, OV_DIR))
+                      or params_from_config(cfg if isinstance(cfg, dict) else {}),
             "mmproj": None,
             "layers": None,
             "context_max": ctx_max,
@@ -298,6 +402,26 @@ def scan() -> list[dict[str, Any]]:
         })
     # Ordner mit Modellen, die nicht als LLM erkennbar sind (z. B. VLM), als Hinweis
     return models
+
+
+def disk_summary() -> dict[str, Any]:
+    """Belegung des Modelle-Ordners auf der Festplatte/SSD (inkl. halb fertiger Downloads)."""
+    total = partial = 0
+    for f in MODELS_DIR.rglob("*"):
+        try:
+            if f.is_file():
+                n = f.stat().st_size
+                total += n
+                if ".cache" in f.parts:
+                    partial += n
+        except OSError:
+            pass
+    try:
+        du = shutil.disk_usage(MODELS_DIR)
+        free, size = du.free, du.total
+    except OSError:
+        free = size = None
+    return {"models_total": total, "partial": partial, "disk_free": free, "disk_total": size}
 
 
 def unsupported_ov_folders() -> list[str]:

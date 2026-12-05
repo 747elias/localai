@@ -20,7 +20,7 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import APP_VERSION, config, devices, engines, hf, models, proc, runner, selftest
+from . import APP_VERSION, config, devices, engines, hf, models, proc, runner, selftest, selfupdate, stats
 from .paths import IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, ROOT, STATIC_DIR, ensure_dirs, find_uv
 
 log = logging.getLogger("localai.server")
@@ -89,7 +89,8 @@ def health() -> dict[str, Any]:
 def status() -> dict[str, Any]:
     manager.check_alive()
     return {"engine": manager.status(), "ram": devices.ram(), "downloads_active": hf.downloads.active_count(),
-            "update": {k: v for k, v in UPDATE.items() if k != "proc"}, "devices_detected": devices.snapshot()["detected"]}
+            "update": {k: v for k, v in UPDATE.items() if k != "proc"}, "devices_detected": devices.snapshot()["detected"],
+            "selfupdate": selfupdate.STATE}
 
 
 @app.get("/api/system")
@@ -122,8 +123,10 @@ def list_models() -> dict[str, Any]:
             m["moe"] = moe is not None
             m["ssd"] = {c: models.ssd_estimate(m["size"], c, avail, moe) for c in (2048, 4096, 8192, 16384, 32768)}
         m["loaded"] = st["model_id"] == m["id"] and st["state"] in ("loading", "ready")
+        m["stats"] = stats.summary(m["id"])
     return {"models": items, "availability": devices.device_availability(), "ram": ram,
-            "ram_available_for_model": avail, "unsupported": models.unsupported_ov_folders()}
+            "ram_available_for_model": avail, "unsupported": models.unsupported_ov_folders(),
+            "disk": models.disk_summary()}
 
 
 @app.post("/api/models/load")
@@ -133,8 +136,8 @@ def load_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         raise HTTPException(404, "Modell nicht gefunden.")
     if not m.get("complete", True):
         raise HTTPException(400, "Das Modell ist unvollständig (es fehlen Teildateien). Bitte erneut herunterladen.")
-    device = str(payload.get("device", "CPU")).upper()
     allowed = ["CPU", "GPU"] if m["format"] == "gguf" else ["CPU", "GPU", "NPU"]
+    device = str(payload.get("device") or default_device(m["format"])).upper()
     if device not in allowed:
         raise HTTPException(400, f"Gerät {device} ist für dieses Format nicht möglich.")
     avail = devices.device_availability()[m["format"]][device]
@@ -146,7 +149,14 @@ def load_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     ngl = None if ngl in (None, "", "all") else int(ngl)
     ssd = _ssd_options(payload.get("ssd"), m)
     manager.load(m, device, ctx, ngl, bool(payload.get("mmproj", True)), ssd)
+    stats.touch(m["id"])
     return {"ok": True, "engine": manager.status()}
+
+
+def default_device(fmt: str) -> str:
+    """Standardgerät: immer die GPU, wenn sie für dieses Format verfügbar ist, sonst CPU."""
+    av = devices.device_availability().get(fmt) or {}
+    return "GPU" if (av.get("GPU") or {}).get("available") or not devices.snapshot()["detected"] else "CPU"
 
 
 def _ssd_options(raw: Any, m: dict[str, Any]) -> dict[str, Any] | None:
@@ -168,6 +178,12 @@ def _ssd_options(raw: Any, m: dict[str, Any]) -> dict[str, Any] | None:
             "threads": threads}
 
 
+@app.post("/api/models/stats/reset")
+def reset_model_stats(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    stats.reset(str(payload.get("id", "")))
+    return {"ok": True}
+
+
 @app.post("/api/models/unload")
 def unload_model() -> dict[str, Any]:
     manager.unload()
@@ -186,14 +202,37 @@ def delete_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         models.delete(m)
     except OSError as exc:
         raise HTTPException(500, f"Löschen fehlgeschlagen: {exc}") from exc
+    stats.forget(m["id"])
     log.info("Modell gelöscht: %s", m["id"])
     return {"ok": True}
 
 
 # --------------------------------------------------------------------------- Hugging Face
 @app.get("/api/hf/search")
-def hf_search(q: str = "", kind: str = "gguf", sort: str = "downloads") -> dict[str, Any]:
-    return {"results": hf.search(q, "gguf" if kind == "gguf" else "openvino", sort)}
+def hf_search(q: str = "", kind: str = "gguf", sort: str = "downloads", type: str = "chat",  # noqa: A002
+              pmin: str = "", pmax: str = "", arch: str = "", fit: str = "", author: str = "",
+              trusted: bool = False, license: str = "", ungated: bool = False, days: int = 0,  # noqa: A002
+              min_dl: int = 0, min_ctx: int = 0, npu: bool = False, cursor: str = "") -> dict[str, Any]:
+    def num(v: str) -> float | None:
+        try:
+            x = float(str(v).replace(",", "."))
+            return x if x > 0 else None
+        except ValueError:
+            return None
+
+    filters = {"type": type, "pmin": num(pmin), "pmax": num(pmax), "arch": arch, "fit": fit, "author": author,
+               "trusted": trusted, "license": license, "ungated": ungated, "days": max(0, days),
+               "min_dl": max(0, min_dl), "min_ctx": max(0, min_ctx), "npu": npu}
+    st = manager.status()
+    avail = devices.ram()["available"] + (st.get("rss") or 0)
+    res = hf.search(q, "gguf" if kind == "gguf" else "openvino", sort, filters, cursor or None, avail)
+    res["ram_available"] = avail
+    return res
+
+
+@app.get("/api/hf/filters")
+def hf_filter_options() -> dict[str, Any]:
+    return {"types": {k: v["label"] for k, v in hf.TYPES.items()}, "trusted": list(hf.TRUSTED)}
 
 
 @app.get("/api/hf/files")
@@ -271,8 +310,9 @@ class ChatJob:
     der Browser hängt sich danach wieder an (/api/chat/jobs/<id>/stream?from=N) und bekommt
     alle Teile, die er verpasst hat."""
 
-    def __init__(self, jid: str, chat_id: str) -> None:
+    def __init__(self, jid: str, chat_id: str, model: dict[str, Any] | None = None) -> None:
         self.id, self.chat_id = jid, chat_id
+        self.model = model or {}  # model_id, device, ssd - für die Tokens/s-Statistik
         self.events: list[str] = []
         self.done = False
         self.created = time.time()
@@ -378,6 +418,11 @@ async def _produce(job: ChatJob, base: str, body: dict[str, Any], fmt: str) -> N
             tps = float(usage["tokens_per_second"])
         elif gen_time and tokens > 1:
             tps = (tokens - 1) / gen_time
+        try:
+            stats.record(job.model.get("id", ""), job.model.get("device", ""), bool(job.model.get("ssd")),
+                         tokens, tps, ttft, timings.get("prompt_per_second"))
+        except Exception:  # noqa: BLE001
+            log.exception("Statistik")
         job.push({"type": "done", "stopped": stopped,
                   "stats": {"tokens": tokens, "ttft": ttft, "tps": tps, "total": end - t0,
                             "prompt_tokens": usage.get("prompt_tokens") or timings.get("prompt_n")}})
@@ -445,7 +490,9 @@ async def chat(payload: dict[str, Any] = Body(...)) -> Any:
     if jid in CHAT_JOBS:  # doppelt gesendet (z. B. nach Verbindungsabbruch): einfach anhängen
         return _stream(CHAT_JOBS[jid], 0)
     _prune_chat_jobs()
-    job = ChatJob(jid, str(payload.get("chat_id") or ""))
+    ms = manager.state
+    job = ChatJob(jid, str(payload.get("chat_id") or ""),
+                  {"id": ms.get("model_id"), "device": ms.get("device"), "ssd": bool(ms.get("ssd"))})
     CHAT_JOBS[jid] = job
     job.task = asyncio.create_task(_produce(job, base, body, manager.state["format"]))
     return _stream(job, 0)
@@ -518,7 +565,8 @@ def clear_cache() -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- Logs
 LOG_SOURCES = {"server": LOGS_DIR / "server.log", "engine": runner.ENGINE_LOG,
-               "downloads": hf.DL_LOG, "update": LOGS_DIR / "update.log", "start": LOGS_DIR / "start.log"}
+               "downloads": hf.DL_LOG, "update": LOGS_DIR / "update.log", "start": LOGS_DIR / "start.log",
+               "selfupdate": selfupdate.UPDATE_LOG}
 
 
 @app.get("/api/logs")
@@ -638,16 +686,44 @@ def update_engines(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]
     return {"ok": True}
 
 
+# --------------------------------------------------------------------------- LocalAI selbst aktualisieren
+@app.get("/api/selfupdate")
+def selfupdate_check(force: bool = False) -> dict[str, Any]:
+    res = selfupdate.check(force=force)
+    res["state"] = selfupdate.STATE
+    res["dev"] = (ROOT / ".git").exists()
+    return res
+
+
+@app.post("/api/selfupdate/apply")
+def selfupdate_apply(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    if STATE["shutting_down"]:
+        raise HTTPException(409, "LocalAI wird gerade beendet.")
+
+    def restart() -> None:
+        STATE["shutting_down"] = True
+        log.info("Update installiert - Neustart (Code %s).", selfupdate.RESTART_CODE)
+        _exit_soon(selfupdate.RESTART_CODE)
+
+    try:
+        return selfupdate.start(restart, force=bool(payload.get("force")))
+    except selfupdate.UpdateError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 # --------------------------------------------------------------------------- Alles stoppen
-def _exit_soon() -> None:
+def _exit_soon(code: int = 0) -> None:
     def later() -> None:
         time.sleep(0.8)
         srv = SERVER_HOLDER.get("server")
         if srv is not None:
             srv.should_exit = True
-        time.sleep(8)
+        time.sleep(12)
         log.warning("Webserver beendet sich nicht von selbst - erzwinge Ende.")
-        os._exit(0)
+        try:
+            _stop_everything()
+        finally:
+            os._exit(code)
 
     threading.Thread(target=later, daemon=True).start()
 

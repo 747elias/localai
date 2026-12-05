@@ -147,9 +147,10 @@ details summary { cursor: pointer; color: var(--muted); }
 .search-row { display: flex; gap: 8px; margin-bottom: 10px; }
 .search-row input { flex: 1; }
 .result-list { display: flex; flex-direction: column; gap: 6px; }
-.result { display: flex; align-items: center; gap: 12px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); cursor: pointer; }
+.result { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); cursor: pointer; }
 .result:hover { border-color: var(--accent2); }
-.result .name { font-weight: 600; word-break: break-all; flex: 1; }
+.result .name { font-weight: 600; word-break: break-all; flex: 1 1 260px; }
+.result .light { font-size: 12px; }
 .result .meta { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
 table.files { width: 100%; border-collapse: collapse; }
 table.files th, table.files td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
@@ -267,3 +268,48 @@ table.files td:nth-child(3), table.files td:nth-child(4) { white-space: nowrap; 
 .ssd-box label.row:first-child { align-items: flex-start; }
 .ssd-box select { width: auto; min-width: 130px; flex: 0 0 auto; }
 .ssd-box .hint { color: var(--muted); font-size: 12px; margin-top: 3px; }
+
+/* ---- Filter (Modelle finden) */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 10px; }
+.chips.small { margin: 6px 0 0; }
+.chip { background: var(--panel2); border: 1px solid var(--border); color: var(--text); border-radius: 999px;
+  padding: 4px 12px; font-size: 12.5px; cursor: pointer; }
+.chips.small .chip { padding: 2px 9px; font-size: 12px; }
+.chip:hover { border-color: var(--accent2); }
+.chip.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.filter-panel { border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel2);
+  padding: 12px; margin-bottom: 12px; }
+.fgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px 16px; margin-bottom: 10px; }
+.fgrid > label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
+.fgrid select, .fgrid input[type=text], .fgrid input[type=number] { width: 100%; }
+.fchecks { display: flex; flex-direction: column; gap: 6px; justify-content: center; font-size: 13px; }
+.range { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+.range input { width: 80px !important; min-width: 0; }
+.tag.strong { color: var(--text); border-color: #4a5170; font-weight: 600; }
+.more-row { display: flex; justify-content: center; margin-top: 10px; }
+
+/* ---- Meine Modelle: Werkzeugleiste, SSD-Belegung, Geschwindigkeit */
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: flex-end; margin-bottom: 12px;
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); }
+.toolbar > input[type=search] { flex: 1 1 220px; }
+.toolbar > label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+.toolbar #mTps { width: 90px; }
+.disk-summary { margin-bottom: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--panel); }
+.disk-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.disk-bar { display: flex; height: 8px; border-radius: 4px; background: #262c3b; overflow: hidden; margin-top: 8px; }
+.disk-bar .dm { background: var(--blue); }
+.disk-bar .do { background: #59607a; }
+.mstats { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; margin: 2px 0 6px; }
+.tps-pill { font-size: 12.5px; background: #1d2b24; border: 1px solid #245c3e; color: #c9f1db; border-radius: 6px; padding: 2px 9px; }
+.tps-pill b { color: var(--green); }
+.empty.small { padding: 18px; }
+
+/* ---- Update */
+.update-btn { position: relative; }
+.update-btn.has-update { border-color: var(--green); color: var(--green); }
+.upd-dot { position: absolute; top: -3px; right: -3px; width: 10px; height: 10px; border-radius: 50%;
+  background: var(--green); box-shadow: 0 0 0 2px var(--bg); }
+.spin-icon { display: inline-block; animation: spin 1.6s linear infinite; }
+.changes { margin: 6px 0 0 18px; padding: 0; font-size: 13px; }
+.note.good-note { border-color: #245c3e; color: #c9f1db; }

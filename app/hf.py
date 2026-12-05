@@ -79,32 +79,304 @@ def _get(url: str, params: Any = None, timeout: float = 20) -> httpx.Response:
     return r
 
 
-# --------------------------------------------------------------------------- Suche
-def search(q: str, kind: str, sort: str = "downloads", limit: int = 40) -> list[dict[str, Any]]:
-    sort = sort if sort in ("downloads", "likes", "lastModified", "trendingScore") else "downloads"
-    params: list[tuple[str, Any]] = [("filter", "gguf" if kind == "gguf" else "openvino"), ("sort", sort),
-                                     ("direction", "-1"), ("limit", str(limit))]
-    if kind != "gguf":
-        params.append(("pipeline_tag", "text-generation"))  # nur Textmodelle (LLMPipeline)
-    if q.strip():
-        params.append(("search", q.strip()))
-    for e in ("downloads", "likes", "lastModified", "gated", "pipeline_tag", "tags"):
-        params.append(("expand[]", e))
-    r = _get(f"{HF}/api/models", params=params)
-    out = []
-    for m in r.json():
-        tags = m.get("tags") or []
-        out.append({
-            "id": m["id"],
-            "downloads": m.get("downloads", 0),
-            "likes": m.get("likes", 0),
-            "lastModified": m.get("lastModified"),
-            "gated": bool(m.get("gated")),
-            "pipeline": m.get("pipeline_tag") or "",
-            "npu_hint": kind == "openvino" and ("int4-cw" in m["id"].lower()),
-            "tags": [t for t in tags if not t.startswith(("base_model:", "license:", "region:", "arxiv:"))][:8],
-        })
+# --------------------------------------------------------------------------- Suche + Filter
+# Typen (Hugging-Face-"pipeline_tag"). Viele GGUF-Repos haben keinen Typ -> zählen als Text.
+TYPES: dict[str, dict[str, Any]] = {
+    "chat":   {"label": "Chat (Text + Bild → Text)", "pipes": None},
+    "text":   {"label": "Text → Text", "pipes": None},
+    "vision": {"label": "Bild + Text → Text", "pipes": ["image-text-to-text"]},
+    "t2i":    {"label": "Text → Bild", "pipes": ["text-to-image"]},
+    "i2i":    {"label": "Bild → Bild", "pipes": ["image-to-image"]},
+    "video":  {"label": "Video", "pipes": ["text-to-video", "image-to-video"]},
+    "asr":    {"label": "Sprache → Text", "pipes": ["automatic-speech-recognition"]},
+    "tts":    {"label": "Text → Sprache", "pipes": ["text-to-speech", "text-to-audio"]},
+    "embed":  {"label": "Einbettungen / Suche", "pipes": ["feature-extraction", "sentence-similarity", "text-ranking"]},
+    "all":    {"label": "Alle Typen", "pipes": None},
+}
+PIPE_LABEL = {
+    "text-generation": "Text → Text", "image-text-to-text": "Bild + Text → Text", "text-to-image": "Text → Bild",
+    "image-to-image": "Bild → Bild", "text-to-video": "Text → Video", "image-to-video": "Bild → Video",
+    "automatic-speech-recognition": "Sprache → Text", "text-to-speech": "Text → Sprache",
+    "text-to-audio": "Text → Audio", "feature-extraction": "Einbettungen", "sentence-similarity": "Einbettungen",
+    "text-ranking": "Reranker", "image-to-text": "Bild → Text", "any-to-any": "Multimodal",
+    "audio-text-to-text": "Audio + Text → Text", "text-classification": "Klassifikation",
+}
+SORTS_SERVER = ("downloads", "likes", "lastModified", "trendingScore", "createdAt")
+SORTS_LOCAL = ("params_desc", "params_asc", "name")
+# Architekturen, die keine Chatmodelle sind (Einbettungen, Bild, Sprache)
+NON_CHAT_ARCH = ("bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "jina-bert-v3", "t5encoder", "clip",
+                 "flux", "sd", "sdxl", "sd3", "wan", "whisper", "wavtokenizer-dec", "outetts", "neo-bert",
+                 "modern-bert", "eurobert", "embeddinggemma")
+MOE_ARCH = ("deepseek2", "deepseek", "gpt-oss", "llama4", "dbrx", "arctic", "jamba", "grok", "qwen3next",
+            "dots1", "minimax-m2", "smallthinker", "mixtral", "glm4moe", "afmoe")
+FREE_LICENSES = ("apache-2.0", "mit", "bsd", "bsd-2-clause", "bsd-3-clause", "cc-by-4.0", "cc0-1.0",
+                 "openrail", "bigscience-openrail-m", "creativeml-openrail-m", "artistic-2.0", "unlicense",
+                 "openmdw-1.0")
+# Bytes pro Parameter einer typischen Quantisierung (Q4_K_M ~4,85 Bit, INT4 ~4,5 Bit, ...)
+BYTES_PER_PARAM = {"q4": 0.61, "int4": 0.57, "int8": 1.07, "fp16": 2.0}
+
+
+def _license(tags: list[str]) -> str:
+    for t in tags:
+        if t.startswith("license:"):
+            return t[8:]
+    return ""
+
+
+def _license_ok(lic: str, want: str) -> bool:
+    if not want:
+        return True
+    if want == "free":
+        return lic in FREE_LICENSES
+    if want == "llama":
+        return lic.startswith("llama")
+    if want == "gemma":
+        return lic.startswith("gemma")
+    if want == "other":
+        return bool(lic) and lic not in FREE_LICENSES and not lic.startswith(("llama", "gemma"))
+    return lic == want
+
+
+_NOT_CHAT_NAME = re.compile(r"(embed|rerank|whisper|tts|stable-diffusion|flux|sdxl|clip|bge-|-e5-|minilm|"
+                            r"bert|detr|yolo|parakeet|kokoro|wav2vec|vits|musicgen|t5-|controlnet)")
+_VLM_NAME = re.compile(r"(-vl-|-vl$|vl-|llava|minicpm-v|multimodal|-vision|pixtral|internvl|smolvlm|florence|"
+                       r"phi-4-mm|qwen2-audio|-omni)")
+
+
+def _is_chat(kind: str, pipe: str, arch: str, repo: str, cfg_arch: str = "") -> bool:
+    low = repo.lower()
+    if _NOT_CHAT_NAME.search(low):
+        return False
+    if kind == "openvino":
+        # Der Chat nutzt die LLMPipeline: nur reine Textmodelle (keine Bild-/Audio-Modelle)
+        if pipe not in ("", "text-generation", "conversational"):
+            return False
+        if cfg_arch:
+            return cfg_arch.endswith(("ForCausalLM", "LMHeadModel")) and not _VLM_NAME.search(low)
+        return not _VLM_NAME.search(low)
+    if pipe not in ("", "text-generation", "image-text-to-text", "any-to-any", "conversational",
+                    "text2text-generation"):
+        return False
+    if arch and arch.lower() in NON_CHAT_ARCH:
+        return False
+    return True
+
+
+def _type_ok(typ: str, pipe: str, chat_ok: bool) -> bool:
+    if typ == "chat":
+        return chat_ok
+    if typ == "text":
+        return chat_ok and pipe in ("", "text-generation", "text2text-generation", "conversational")
+    if typ == "all":
+        return True
+    return pipe in (TYPES.get(typ) or {}).get("pipes", [])
+
+
+def _fmt_params(v: float) -> str:
+    return f"{int(round(v * 1000))}M" if v < 1 else f"{v:g}B"
+
+
+def _quant_kind(repo: str, kind: str) -> str:
+    low = repo.lower()
+    if kind == "gguf":
+        return "q4"
+    for q in ("int8", "fp16"):
+        if q in low:
+            return q
+    return "int4"
+
+
+def _enrich(m: dict[str, Any], kind: str, avail: int) -> dict[str, Any]:
+    repo = m["id"]
+    tags = m.get("tags") or []
+    g = m.get("gguf") or {}
+    pipe = m.get("pipeline_tag") or ""
+    arch = g.get("architecture") or ((m.get("config") or {}).get("model_type") or "")
+    pinfo = models.params_from_name(repo.split("/")[-1])
+    # Der Name ("35B-A3B", "8B") ist meist zuverlässiger als gguf.total von Hugging Face - das stammt
+    # aus irgendeiner GGUF-Datei des Repos (manchmal mmproj oder MTP-Kopf -> viel zu klein).
+    if g.get("total") and (not pinfo or pinfo.get("approx")):
+        pinfo = {"total": round(g["total"] / 1e9, 2), "active": (pinfo or {}).get("active"),
+                 "moe": bool((pinfo or {}).get("moe")), "approx": False}
+    elif kind == "openvino" and m.get("safetensors", {}).get("total"):
+        pinfo = pinfo or {"total": round(m["safetensors"]["total"] / 1e9, 2), "active": None, "moe": False,
+                          "approx": False}
+    moe = bool(pinfo and pinfo.get("moe")) or ("moe" in arch.lower()) or arch.lower() in MOE_ARCH \
+        or bool(re.search(r"(?<![a-z])moe(?![a-z])", repo.lower()))
+    if pinfo:
+        pinfo["moe"] = moe
+    cfg_arch = ((m.get("config") or {}).get("architectures") or [""])[0] or ""
+    chat_ok = _is_chat(kind, pipe, arch, repo, cfg_arch)
+    out: dict[str, Any] = {
+        "id": repo, "author": repo.split("/")[0],
+        "downloads": m.get("downloads", 0), "likes": m.get("likes", 0),
+        "lastModified": m.get("lastModified"), "createdAt": m.get("createdAt"),
+        "gated": bool(m.get("gated")), "pipeline": pipe,
+        "type_label": PIPE_LABEL.get(pipe, pipe) if pipe else ("Text → Text" if chat_ok else (
+            "Bild + Text → Text" if _VLM_NAME.search(repo.lower()) else "unbekannt")),
+        "chat_ok": chat_ok, "params": pinfo, "moe": moe, "arch": arch,
+        "ctx": g.get("context_length"), "license": _license(tags),
+        "trusted": repo.split("/")[0] in TRUSTED,
+        "npu_hint": kind == "openvino" and ("int4-cw" in repo.lower() or "int4_cw" in repo.lower()),
+        "tags": [t for t in tags if not t.startswith(("base_model:", "license:", "region:", "arxiv:", "dataset:"))][:8],
+    }
+    # Grösse und RAM-Bedarf grob schätzen (typische Quantisierung: GGUF Q4_K_M, OpenVINO laut Name)
+    if pinfo and pinfo.get("total") and chat_ok:
+        qk = _quant_kind(repo, kind)
+        est = int(pinfo["total"] * 1e9 * BYTES_PER_PARAM[qk])
+        need = models.ram_need(est, 8192 if kind == "gguf" else 4096, kind)
+        out["est_size"] = est
+        out["est_quant"] = {"q4": "Q4_K_M", "int4": "INT4", "int8": "INT8", "fp16": "FP16"}[qk]
+        out["fit"] = models.ram_light(need, avail)
+        if kind == "gguf" and out["fit"]["level"] == "red":
+            frac = None
+            if moe:
+                frac = (pinfo["active"] / pinfo["total"]) if pinfo.get("active") else 0.15
+                frac = min(1.0, 0.12 + 0.88 * frac) if pinfo.get("active") else frac
+            ssd = models.ssd_estimate(est, 4096, avail, frac)
+            out["ssd"] = {"tps": ssd["tps"], "speed": ssd["speed"], "label": ssd["label"]}
     return out
+
+
+def _passes(r: dict[str, Any], f: dict[str, Any], kind: str) -> bool:
+    if f.get("hide_tests", True) and re.search(r"(tiny[-_]?random|random[-_]tiny|-random$|testing-|^hf-internal-testing/)",
+                                               r["id"].lower()):
+        return False  # Testmodelle mit Zufallsgewichten
+    if not _type_ok(f.get("type") or "chat", r["pipeline"], r["chat_ok"]):
+        return False
+    p = r["params"] or {}
+    if f.get("pmin") is not None or f.get("pmax") is not None:
+        if not p.get("total"):
+            return False
+        if f.get("pmin") is not None and p["total"] < f["pmin"] * 0.97:
+            return False
+        if f.get("pmax") is not None and p["total"] > f["pmax"] * 1.03:
+            return False
+    if f.get("arch") == "moe" and not r["moe"]:
+        return False
+    if f.get("arch") == "dense" and r["moe"]:
+        return False
+    fit = f.get("fit")
+    if fit:
+        lvl = (r.get("fit") or {}).get("level")
+        if fit == "ram" and lvl not in ("green", "yellow"):
+            return False
+        if fit == "ram_good" and lvl != "green":
+            return False
+        if fit == "ssd" and not (lvl in ("green", "yellow") or (r.get("ssd") or {}).get("speed") in ("ok", "slow")):
+            return False
+    if f.get("trusted") and not r["trusted"]:
+        return False
+    if not _license_ok(r["license"], f.get("license") or ""):
+        return False
+    if f.get("ungated") and r["gated"]:
+        return False
+    if f.get("days"):
+        try:
+            ts = time.mktime(time.strptime((r["lastModified"] or "")[:19], "%Y-%m-%dT%H:%M:%S"))
+        except ValueError:
+            return False
+        if time.time() - ts > f["days"] * 86400:
+            return False
+    if f.get("min_dl") and (r["downloads"] or 0) < f["min_dl"]:
+        return False
+    if f.get("min_ctx") and kind == "gguf" and (r["ctx"] or 0) < f["min_ctx"]:
+        return False
+    if f.get("npu") and not r["npu_hint"]:
+        return False
+    return True
+
+
+def _page(url: str, params: Any) -> tuple[list[dict[str, Any]], str | None]:
+    r = _get(url, params=params, timeout=30)
+    nxt = r.links.get("next", {}).get("url") if r.links else None
+    return r.json(), nxt
+
+
+def search(q: str, kind: str, sort: str = "downloads", filters: dict[str, Any] | None = None,
+           cursor: str | None = None, avail: int = 0, want: int = 40) -> dict[str, Any]:
+    """Modelle auf Hugging Face suchen. Was die HF-API selbst filtern kann (Format, Typ, Parameterzahl,
+    Anbieter), filtert sie; der Rest wird hier geprüft - dazu werden bei Bedarf mehrere Seiten gelesen."""
+    f = dict(filters or {})
+    typ = f.get("type") if f.get("type") in TYPES else "chat"
+    f["type"] = typ
+    local_sort = sort if sort in SORTS_LOCAL else None
+    server_sort = sort if sort in SORTS_SERVER else "downloads"
+    base: list[tuple[str, Any]] = [("filter", "gguf" if kind == "gguf" else "openvino"), ("sort", server_sort),
+                                   ("direction", "-1"), ("limit", "100")]
+    if q.strip():
+        base.append(("search", q.strip()))
+    elif f.get("npu") and kind == "openvino":
+        base.append(("search", "int4-cw"))  # NPU-taugliche Modelle heissen meist "...-int4-cw-ov"
+    author = (f.get("author") or "").strip()
+    if author and re.fullmatch(r"[\w.\-]+", author):
+        base.append(("author", author))
+    if kind == "gguf" and (f.get("pmin") is not None or f.get("pmax") is not None):
+        rng = []
+        if f.get("pmin") is not None:
+            rng.append("min:" + _fmt_params(f["pmin"] * 0.97))
+        if f.get("pmax") is not None:
+            rng.append("max:" + _fmt_params(f["pmax"] * 1.03))
+        base.append(("num_parameters", ",".join(rng)))
+    for e in ("downloads", "likes", "lastModified", "createdAt", "gated", "pipeline_tag", "tags",
+              "gguf" if kind == "gguf" else "config"):
+        base.append(("expand[]", e))
+    pipes = TYPES[typ]["pipes"]
+    url = f"{HF}/api/models"
+    streams: list[tuple[str, Any]] = []
+    if cursor:
+        if not cursor.startswith(url + "?"):
+            raise HFError("Ungültige Fortsetzung der Suche.", 400)
+        streams = [(cursor, None)]
+    elif pipes and len(pipes) > 1:
+        streams = [(url, base + [("pipeline_tag", pp)]) for pp in pipes]
+    else:
+        streams = [(url, base + ([("pipeline_tag", pipes[0])] if pipes else []))]
+
+    seen: set[str] = set()
+    results: list[dict[str, Any]] = []
+    scanned = 0
+    nxt: str | None = None
+    if len(streams) > 1:  # mehrere Typen: je eine Anfrage, danach zusammenführen
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(len(streams)) as ex:
+            pages = list(ex.map(lambda st: _page(*st), streams))
+        raw = [m for items, _ in pages for m in items]
+        key = {"downloads": "downloads", "likes": "likes", "trendingScore": "trendingScore"}.get(server_sort)
+        if key:
+            raw.sort(key=lambda m: -(m.get(key) or 0))
+        else:
+            raw.sort(key=lambda m: m.get(server_sort) or "", reverse=True)
+        for m in raw:
+            scanned += 1
+            if m["id"] in seen:
+                continue
+            seen.add(m["id"])
+            r = _enrich(m, kind, avail)
+            if _passes(r, f, kind):
+                results.append(r)
+    else:
+        u, params = streams[0]
+        for _ in range(5):  # höchstens 5 Seiten à 100 Modelle durchsuchen
+            items, nxt = _page(u, params)
+            for m in items:
+                scanned += 1
+                if m["id"] in seen:
+                    continue
+                seen.add(m["id"])
+                r = _enrich(m, kind, avail)
+                if _passes(r, f, kind):
+                    results.append(r)
+            if len(results) >= want or not nxt:
+                break
+            u, params = nxt, None
+    if local_sort == "params_desc":
+        results.sort(key=lambda r: -((r["params"] or {}).get("total") or -1))
+    elif local_sort == "params_asc":
+        results.sort(key=lambda r: ((r["params"] or {}).get("total") or 1e9))
+    elif local_sort == "name":
+        results.sort(key=lambda r: r["id"].split("/")[-1].lower())
+    return {"results": results, "next": nxt, "scanned": scanned}
 
 
 def _tree(repo: str) -> list[dict[str, Any]]:

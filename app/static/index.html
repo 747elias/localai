@@ -19,6 +19,7 @@
     <div class="bar"><div class="fill" id="ramFill"></div></div>
     <span id="ramText">–</span>
   </div>
+  <button class="btn update-btn" id="updateBtn" title="LocalAI auf die neueste Version aktualisieren">&#10227; Update<span class="upd-dot hidden" id="updateDot"></span></button>
   <button class="btn danger big" id="stopAllBtn" title="Alle Modelle, Downloads und den Webserver beenden">&#9632; Alles stoppen</button>
 </header>
 
@@ -38,6 +39,40 @@
         <span class="muted" id="modelsSummary"></span>
         <button class="btn" id="refreshModelsBtn">Aktualisieren</button>
       </div>
+    </div>
+    <div id="diskSummary" class="disk-summary hidden"></div>
+    <div id="modelsToolbar" class="toolbar hidden">
+      <input type="search" id="mSearch" placeholder="Meine Modelle durchsuchen …" autocomplete="off">
+      <label>Sortieren
+        <select id="mSort">
+          <option value="name">Name A–Z</option>
+          <option value="size_desc">Grösse (gross → klein)</option>
+          <option value="size_asc">Grösse (klein → gross)</option>
+          <option value="params_desc">Parameter (viele → wenige)</option>
+          <option value="params_asc">Parameter (wenige → viele)</option>
+          <option value="tps_desc">Ø Tokens/s (schnellste zuerst)</option>
+          <option value="used">Zuletzt benutzt</option>
+          <option value="added">Zuletzt heruntergeladen</option>
+        </select></label>
+      <label>Format
+        <select id="mFormat"><option value="">Alle</option><option value="gguf">GGUF</option><option value="openvino">OpenVINO</option></select></label>
+      <label>Gerät
+        <select id="mDevice" title="Nur Modelle, die auf diesem Gerät laufen können"><option value="">Alle</option><option value="GPU">GPU</option><option value="CPU">CPU</option><option value="NPU">NPU</option></select></label>
+      <label>Parameter (B)
+        <span class="range"><input type="number" id="mPmin" min="0" step="any" placeholder="min"> – <input type="number" id="mPmax" min="0" step="any" placeholder="max"></span></label>
+      <label title="Gemessener Durchschnitt aus deinen Chats">Mind. Tokens/s
+        <input type="number" id="mTps" min="0" step="any" placeholder="egal"></label>
+      <label>Eigenschaft
+        <select id="mProp">
+          <option value="">Alle</option>
+          <option value="moe">Nur MoE</option>
+          <option value="dense">Nur dichte Modelle</option>
+          <option value="vision">Mit Bildverständnis</option>
+          <option value="fits">Passt in den RAM</option>
+          <option value="used">Schon benutzt (mit Messung)</option>
+          <option value="unused">Noch nie benutzt</option>
+        </select></label>
+      <button class="btn small" id="mReset" type="button">Zurücksetzen</button>
     </div>
     <div id="unsupportedNote" class="note warn hidden"></div>
     <div id="modelsList" class="cards"></div>
@@ -84,13 +119,49 @@
         <select id="sortSelect" title="Sortierung">
           <option value="downloads">Downloads</option>
           <option value="likes">Likes</option>
-          <option value="lastModified">Zuletzt aktualisiert</option>
           <option value="trendingScore">Im Trend</option>
+          <option value="lastModified">Zuletzt aktualisiert</option>
+          <option value="createdAt">Neueste</option>
+          <option value="params_desc">Parameter (viele → wenige)</option>
+          <option value="params_asc">Parameter (wenige → viele)</option>
+          <option value="name">Name A–Z</option>
         </select>
+        <button class="btn" type="button" id="filterToggle">Filter <span class="badge hidden" id="filterCount">0</span></button>
         <button class="btn primary" type="submit">Suchen</button>
       </form>
+      <div class="chips" id="typeChips" title="Was das Modell kann (Eingabe → Ausgabe)"></div>
+      <div id="filterPanel" class="filter-panel hidden">
+        <div class="fgrid">
+          <label>Parameter (Milliarden, B)
+            <span class="range"><input type="number" id="fPmin" min="0" step="any" placeholder="min"> – <input type="number" id="fPmax" min="0" step="any" placeholder="max"></span>
+            <span class="chips small" id="pChips"></span></label>
+          <label>Architektur
+            <select id="fArch"><option value="">Alle</option><option value="moe">MoE (Mixture of Experts – schnell, ideal für SSD-Modus)</option><option value="dense">Dicht (klassisch)</option></select></label>
+          <label>Passt auf diesen Laptop
+            <select id="fFit"><option value="">Egal</option><option value="ram_good">Passt gut in den RAM</option><option value="ram">Passt in den RAM (auch knapp)</option><option value="ssd">RAM oder SSD-Modus mit mind. 1 Token/s</option></select></label>
+          <label>Anbieter
+            <select id="fTrusted"><option value="">Alle</option><option value="1">Nur bekannte Anbieter</option></select>
+            <input type="text" id="fAuthor" placeholder="oder Name, z. B. unsloth" list="authorList" autocomplete="off" spellcheck="false">
+            <datalist id="authorList"></datalist></label>
+          <label>Lizenz
+            <select id="fLicense"><option value="">Alle</option><option value="free">Frei (Apache, MIT, BSD, CC-BY …)</option><option value="apache-2.0">Apache 2.0</option><option value="mit">MIT</option><option value="llama">Llama-Lizenz</option><option value="gemma">Gemma-Lizenz</option><option value="other">Andere</option></select></label>
+          <label class="gguf-only">Kontext mindestens
+            <select id="fCtx"><option value="0">Egal</option><option value="8192">8k</option><option value="32768">32k</option><option value="131072">128k</option><option value="262144">256k</option><option value="1000000">1M</option></select></label>
+          <label>Aktualisiert innerhalb
+            <select id="fDays"><option value="0">Egal</option><option value="7">7 Tagen</option><option value="30">30 Tagen</option><option value="90">3 Monaten</option><option value="365">1 Jahr</option></select></label>
+          <label>Downloads (30 Tage) mindestens
+            <select id="fDl"><option value="0">Egal</option><option value="100">100</option><option value="1000">1 000</option><option value="10000">10 000</option><option value="100000">100 000</option></select></label>
+          <div class="fchecks">
+            <label class="row gap"><input type="checkbox" id="fUngated"> Ohne Freischaltung (nicht zugangsbeschränkt)</label>
+            <label class="row gap ov-only"><input type="checkbox" id="fNpu"> NPU-geeignet (INT4 kanalweise)</label>
+          </div>
+        </div>
+        <div class="row gap"><button class="btn small" type="button" id="fReset">Filter zurücksetzen</button>
+          <span class="muted small-text">Filter wirken sofort. Grösse und RAM-Bedarf sind Schätzungen für eine typische Quantisierung (GGUF: Q4_K_M).</span></div>
+      </div>
       <div id="searchStatus" class="muted"></div>
       <div id="searchResults" class="result-list"></div>
+      <div class="more-row"><button class="btn hidden" id="moreBtn" type="button">Weitere Treffer laden</button></div>
     </div>
   </section>
 
@@ -156,6 +227,16 @@
           ein <b>OpenVINO-Modell auf der GPU</b> verwenden.</div>
       </div>
       <div class="panel">
+        <h3>LocalAI-Version</h3>
+        <div id="versionInfo" class="kv"></div>
+        <div class="row gap wrap" style="margin-top:8px">
+          <button class="btn" id="checkUpdateBtn">Nach Updates suchen</button>
+          <button class="btn primary" id="settingsUpdateBtn">Update …</button>
+        </div>
+        <p class="muted small-text">Das Update holt die neueste Version von GitHub, ersetzt nur die Programmdateien und startet
+          LocalAI neu. Modelle, Engines, Chats und Einstellungen bleiben erhalten.</p>
+      </div>
+      <div class="panel">
         <h3>Hugging Face Token</h3>
         <p class="muted small-text">Nur nötig für zugangsbeschränkte Modelle (z. B. Llama). Token unter
           huggingface.co → Settings → Access Tokens erstellen (Typ „Read“). Wird nur lokal in data\config.json gespeichert.</p>
@@ -188,6 +269,7 @@
             <option value="engine">Engine (Modell)</option>
             <option value="downloads">Downloads</option>
             <option value="update">Engine-Update</option>
+            <option value="selfupdate">LocalAI-Update</option>
             <option value="start">Start-Protokoll</option>
           </select>
           <label class="row gap small-text"><input type="checkbox" id="logAuto" checked> automatisch</label>
@@ -207,6 +289,16 @@
     <p>Alle Modelle, Downloads und der Webserver wurden beendet.</p>
     <p><b>Zum Neustarten <span class="start-script">start.bat</span> ausführen.</b></p>
     <p class="muted small-text">Dieses Browserfenster kann geschlossen werden.</p>
+  </div>
+</div>
+
+<div id="updateOverlay" class="overlay hidden">
+  <div class="overlay-box">
+    <div class="big-icon spin-icon">&#10227;</div>
+    <h2>LocalAI wird aktualisiert</h2>
+    <p id="updateStep">Starte …</p>
+    <div class="progress hidden" id="updateProg"><div></div></div>
+    <p class="muted small-text" id="updateHint">Die Seite lädt sich nach dem Neustart von selbst neu.</p>
   </div>
 </div>
 

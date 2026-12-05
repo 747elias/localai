@@ -27,6 +27,9 @@ URL="http://127.0.0.1:8765"
 mkdir -p "$ROOT/logs"
 LOG="$ROOT/logs/start.log"
 printf '\n===== Start %s =====\n' "$(date '+%Y-%m-%d %H:%M:%S')" >>"$LOG"
+OPENBROWSER="--open-browser"
+RESTART=0
+if [ "${1:-}" = restart ]; then OPENBROWSER=""; RESTART=1; fi
 
 pause_exit() {
     echo
@@ -75,7 +78,7 @@ echo
 # ---------------------------------------------------------------------
 #  Laeuft LocalAI schon? Dann nur den Browser oeffnen.
 # ---------------------------------------------------------------------
-if is_running; then
+if [ "$RESTART" = 0 ] && is_running; then
     echo "  LocalAI laeuft bereits - oeffne nur den Browser ..."
     open_browser
     sleep 2
@@ -145,8 +148,15 @@ fi
 #  4. Webserver starten (oeffnet den Browser, sobald er bereit ist)
 # ---------------------------------------------------------------------
 echo "  [4/4] Starte LocalAI ..."
-"$PY" -m app --open-browser
+"$PY" -m app $OPENBROWSER
 EXITCODE=$?
+if [ "$EXITCODE" = 42 ]; then
+    # Update wurde installiert (start.sh evtl. ersetzt) -> neue Version starten, ohne neues Browserfenster
+    echo
+    echo "  Update installiert - LocalAI startet neu ..."
+    echo "Update installiert - Neustart" >>"$LOG"
+    exec bash "$ROOT/start.sh" restart
+fi
 if [ "$EXITCODE" = 0 ]; then
     echo
     echo "  LocalAI wurde beendet. Zum Neustarten start.sh ausfuehren."

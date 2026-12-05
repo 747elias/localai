@@ -123,8 +123,10 @@ def main() -> int:
         print("  Dieses Terminal offen lassen. Beenden: Button 'Alles stoppen', Strg+C oder Terminal schliessen.")
     print()
     server.run()
-    log.info("LocalAI beendet.")
-    return 0
+    from . import selfupdate
+    code = selfupdate.EXIT["code"]
+    log.info("LocalAI beendet%s.", " - Neustart nach Update" if code == selfupdate.RESTART_CODE else "")
+    return code
 
 
 if __name__ == "__main__":

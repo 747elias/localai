@@ -25,6 +25,8 @@ set "PYTHONIOENCODING=utf-8"
 set "HF_HOME=%ROOT%\cache\hf"
 set "PY=%ROOT%\.venv\Scripts\python.exe"
 set "LOG=%ROOT%\logs\start.log"
+set "OPENBROWSER=--open-browser"
+if /i "%~1"=="restart" set "OPENBROWSER="
 if not exist "%ROOT%\logs" mkdir "%ROOT%\logs"
 echo.>>"%LOG%"
 echo ===== Start %date% %time% =====>>"%LOG%"
@@ -38,6 +40,7 @@ echo.
 rem ---------------------------------------------------------------------
 rem  Laeuft LocalAI schon? Dann nur den Browser oeffnen.
 rem ---------------------------------------------------------------------
+if /i "%~1"=="restart" goto :after_check
 powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $r = Invoke-RestMethod -Uri 'http://127.0.0.1:8765/api/health' -TimeoutSec 2; if ($r.app -eq 'localai') { exit 0 } else { exit 1 } } catch { exit 1 }"
 if not errorlevel 1 (
     echo  LocalAI laeuft bereits - oeffne nur den Browser ...
@@ -45,6 +48,7 @@ if not errorlevel 1 (
     timeout /t 3 >nul
     exit /b 0
 )
+:after_check
 
 rem ---------------------------------------------------------------------
 rem  1. uv herunterladen (Paket- und Python-Verwaltung)
@@ -108,9 +112,10 @@ rem ---------------------------------------------------------------------
 rem  4. Webserver starten (oeffnet den Browser, sobald er bereit ist)
 rem ---------------------------------------------------------------------
 echo  [4/4] Starte LocalAI ...
-"%PY%" -m app --open-browser
+"%PY%" -m app %OPENBROWSER%
 set "EXITCODE=%errorlevel%"
 if "%EXITCODE%"=="0" goto :ended
+if "%EXITCODE%"=="42" goto :updated
 if "%EXITCODE%"=="3" (
     echo.
     echo  FEHLER: Port 8765 ist von einem anderen Programm belegt.
@@ -125,6 +130,14 @@ echo  Details stehen in: logs\server.log
 echo.
 pause
 exit /b %EXITCODE%
+
+:updated
+rem  Update wurde installiert: neue start.bat uebernehmen und neu starten (ohne neues
+rem  Browserfenster). Muss EINE Zeile sein - danach ist diese Datei bereits ersetzt.
+echo.
+echo  Update installiert - LocalAI startet neu ...
+echo Update installiert - Neustart>>"%LOG%"
+if exist "%ROOT%\start.bat.new" (move /y "%ROOT%\start.bat.new" "%ROOT%\start.bat" >nul & "%ROOT%\start.bat" restart) else ("%ROOT%\start.bat" restart)
 
 :ended
 echo.
