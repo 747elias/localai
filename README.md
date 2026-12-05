@@ -89,7 +89,8 @@ Oben gibt es vier Bereiche: **Chat** (Startseite), **Meine Modelle**, **Modelle 
   Downloads laufen im Hintergrund weiter, auch wenn der Browser-Tab geschlossen ist.
   * **Typ** (Knöpfe unter dem Suchfeld): *Chat* (Standard: alles, was im Chat läuft), *Text → Text*,
     *Bild + Text → Text*, *Text → Bild*, *Bild → Bild*, *Video*, *Sprache → Text*, *Text → Sprache*,
-    *Einbettungen/Suche*, *Alle*. Modelle, die nicht im Chat laufen, sind rot markiert.
+    *Einbettungen/Suche*, *Alle*. Modelle, die nicht im Chat laufen, sind rot markiert;
+    Bildmodelle, die LocalAI im Chat nutzen kann, sind grün (🎨 … · im Chat nutzbar).
   * **Filter** (Knopf „Filter“): Parameter in Milliarden (min/max oder Schnellwahl „bis 4B“ … „über 40B“),
     MoE oder dicht, **passt auf diesen Laptop** (gut in den RAM / knapp / RAM oder SSD-Modus mit mind.
     1 Token/s), Anbieter (bekannte oder ein bestimmter), Lizenz, Mindest-Kontext (GGUF), aktualisiert
@@ -150,7 +151,7 @@ auf CPU, GPU oder NPU. Nichts geht ins Internet.
    Spracherkennungs-Modelle erscheinen **nicht unter „Meine Modelle“**, nur hier in den Einstellungen.
 2. Modell, Gerät, Sprache (Standard: Deutsch) und Tastenkürzel wählen.
 3. **Starten** – oder **„Beim Start von LocalAI automatisch starten“** anhaken.
-   Oben in der Leiste zeigt 🎤, dass die Spracheingabe läuft (rot = nimmt gerade auf).
+   Oben in der Leiste erscheint 🎤, sobald die Spracheingabe bereit ist (rot = nimmt gerade auf).
 
 **Benutzen:**
 
@@ -169,6 +170,40 @@ auf CPU, GPU oder NPU. Nichts geht ins Internet.
 * Tipp: Schweizerdeutsch wird als Hochdeutsch geschrieben. Hochdeutsch sprechen ergibt die besten
   Resultate. Sprichst du eine andere Sprache, stell *Sprache* um oder wähle *Automatisch erkennen*.
 * Protokoll: *Live-Log → Spracheingabe* bzw. `logs\voice.log`.
+
+## Bilder erzeugen (Text → Bild, Bild → Bild)
+
+Bildmodelle erzeugen im **Chat** Bilder aus einer Beschreibung, lokal auf CPU oder GPU.
+
+1. **Herunterladen**: unter *Modelle finden → OpenVINO*. Unter *Empfohlen* stehen zwei Bildmodelle:
+   * **🎨 LCM Dreamshaper v7** (1,1 GB): schnell, nur 4 Schritte, 512 × 512.
+     Hier gemessen: ca. 12 s pro Bild auf der CPU, auf der GPU schneller.
+   * **🎨 Stable Diffusion XL** (3,5 GB): detaillierter, 1024 × 1024, aber deutlich langsamer.
+     Am besten auf der GPU.
+
+   Weitere findest du mit *Typ „Text → Bild“*: Grün markierte („im Chat nutzbar“) funktionieren.
+   Unterstützt sind OpenVINO-Bildmodelle (Stable Diffusion 1.5/2/XL/3, LCM, FLUX.1 …).
+   GGUF-Bildmodelle gehen nicht.
+2. **Laden**: unter *Meine Modelle* (Markierung **🎨 Text → Bild**), Gerät **GPU** oder **CPU**.
+   Ein Bildmodell kann zusätzlich zu einem Chatmodell geladen sein.
+3. **Im Chat** oben bei *🤖 Modell* das Bildmodell (🎨) wählen und beschreiben, was auf dem Bild sein soll.
+   **Englische Beschreibungen funktionieren meist besser**, z. B. „a red fox in a snowy forest, digital
+   painting“.
+   * Über dem Eingabefeld:
+     * **Grösse**: Quadrat, hoch oder quer.
+     * **Schritte**: mehr = detaillierter, aber langsamer; leer = Standard des Modells.
+     * **Seed**: gleicher Seed + gleiche Beschreibung = gleiches Bild; leer = jedes Mal neu.
+     * **Ohne**: was nicht auf dem Bild sein soll (nicht bei allen Modellen).
+   * Während das Bild entsteht, siehst du den Fortschritt (Schritt x von y). *Antwort stoppen* bricht ab.
+   * Unter jedem Bild:
+     * **⬇ Speichern**
+     * **🎲 Seed übernehmen**: um Varianten desselben Bildes zu erzeugen.
+     * Klick aufs Bild: volle Grösse.
+   * **Bild → Bild**: Mit 📎 ein Bild anhängen und beschreiben, wie es aussehen soll (z. B. „the same
+     house in summer“). **Veränderung** bestimmt, wie stark das Bild verändert wird.
+     Beim ersten Mal wird dafür ein zweiter Teil des Modells geladen (braucht zusätzlich RAM).
+* Die Bilder liegen in `data\images\` und bleiben bei Updates erhalten.
+  Löscht man den Chat, werden auch seine Bilder gelöscht.
 
 ## Erstes Modell zum Testen
 
@@ -238,6 +273,7 @@ dann bei Bedarf direkt von der SSD.
 |---|---|---|
 | GGUF (`.gguf`) | llama.cpp (`llama-server.exe`) | CPU, GPU (Vulkan) |
 | OpenVINO IR (`openvino_model.xml`) | OpenVINO GenAI (`ov_server.py`) | CPU, GPU, NPU |
+| OpenVINO-Bildmodell (`model_index.json`) | OpenVINO GenAI (`image_server.py`) | CPU, GPU |
 
 * **NPU**: braucht Modelle mit **symmetrischer INT4-Quantisierung**, am besten kanalweise
   (meist „int4-cw“ im Namen). LocalAI liest die Quantisierung aus dem Modell und zeigt, ob es NPU-tauglich ist.
@@ -263,6 +299,7 @@ main\
   data\downloads.json   Download-Warteschlange (unterbrochene Downloads laufen weiter)
   data\stats.json       gemessene Tokens/s und Ladezeiten pro Modell und Gerät
   data\installed.json   installierte LocalAI-Version (für die Update-Prüfung)
+  data\images\          im Chat erzeugte Bilder
   tools\                uv und Python 3.12
   .venv\                Python-Pakete
 ```
@@ -341,6 +378,19 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   eigener Port ab 8781, eigenes Log). `/api/status` liefert alle als `engines`; der Chat schickt `model_id`
   mit, Stoppen gilt nur für die eigene Antwort (`job_id`). Antworten laufen pro Chat (mehrere gleichzeitig);
   `ov_server` stellt gleichzeitige Anfragen in eine Warteschlange, statt die laufende abzubrechen.
+* **Bilder** (`app/image_server.py`): eigener Engine-Prozess pro Bildmodell mit
+  `openvino_genai.Text2ImagePipeline` (bzw. `Image2ImagePipeline` für Bild → Bild, wird erst bei Bedarf geladen).
+  Bildmodelle sind OpenVINO-Ordner mit `model_index.json` (diffusers-Aufbau: `text_encoder/`, `unet/` bzw.
+  `transformer/`, `vae_decoder/` …). Sie erscheinen als *ein* Modell in *Meine Modelle*.
+  Der `safety_checker` (ca. 1,2 GB) wird nicht heruntergeladen, weil OpenVINO GenAI ihn nicht nutzt.
+  Fortschritt und Abbrechen laufen über den Callback der Pipeline (Server-Sent Events wie beim Chat).
+  Die Erzeugung läuft im Server weiter, auch wenn die Seite neu geladen wird. Das fertige PNG wird in
+  `data/images/<auftrag>.png` gespeichert; im Chat steht nur der Link dazu.
+  Standardwerte je Modellart (aus `model_index.json`):
+  * LCM: 4 Schritte, 512 × 512
+  * SDXL/SD3: 25–28 Schritte, 1024 × 1024
+  * FLUX: 4 Schritte, 1024 × 1024
+  * SD 1.5: 25 Schritte, 512 × 512
 * **Spracheingabe** (`app/voice.py`, `app/voice_server.py`): eigener Prozess (Port ab 8890) mit
   `openvino_genai.WhisperPipeline` (Sprache, Aufgabe „transcribe“, eigene Wörter als `initial_prompt`).
   Whisper-Modelle sind OpenVINO-Ordner mit `openvino_encoder_model.xml` + `openvino_decoder_model.xml`.

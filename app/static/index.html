@@ -183,7 +183,7 @@
           <div class="chat-title" id="chatTitle">Chat</div>
           <label class="think-sel model-sel" title="Mit welchem geladenen Modell du in diesem Chat sprichst">🤖 Modell
             <select id="chatModel"><option value="">Kein Modell geladen</option></select></label>
-          <label class="think-sel" title="Wie viel das Modell vor der Antwort nachdenkt (nur bei Modellen, die denken können)">🧠 Denken
+          <label class="think-sel" id="thinkSel" title="Wie viel das Modell vor der Antwort nachdenkt (nur bei Modellen, die denken können)">🧠 Denken
             <select id="thinkLevel">
               <option value="auto">Automatisch</option>
               <option value="off">Aus</option>
@@ -213,6 +213,19 @@
         <div id="noModelHint" class="note hidden">Kein Modell geladen. Bitte zuerst unter <a href="#models">Meine Modelle</a> ein Modell laden.</div>
         <form id="composer" class="composer">
           <div id="attachPreview" class="attach-preview hidden"></div>
+          <div id="imgOpts" class="img-opts hidden">
+            <span class="img-opts-title">🎨 Bild erzeugen</span>
+            <label>Grösse <select id="imgSize"></select></label>
+            <label title="Mehr Schritte = mehr Details, aber langsamer. Leer = Standard des Modells">Schritte
+              <input type="number" id="imgSteps" min="1" max="150" step="1"></label>
+            <label title="Gleicher Seed + gleiche Beschreibung = gleiches Bild. Leer = jedes Mal ein neues Bild">Seed
+              <input type="number" id="imgSeed" min="0" step="1" placeholder="zufällig"></label>
+            <label class="grow" id="imgNegWrap" title="Was NICHT auf dem Bild sein soll">Ohne
+              <input type="text" id="imgNeg" placeholder="z. B. unscharf, Text, Wasserzeichen"></label>
+            <label id="imgStrengthWrap" class="hidden" title="Wie stark das angehängte Bild verändert wird: wenig = nah am Original, viel = fast neues Bild">Veränderung <b id="imgStrengthVal">60 %</b>
+              <input type="range" id="imgStrength" min="0.1" max="1" step="0.05" value="0.6"></label>
+            <span class="small-text" title="Bildmodelle wurden fast nur mit englischen Beschreibungen trainiert">💡 Englische Beschreibungen funktionieren meist besser</span>
+          </div>
           <div class="composer-row">
             <label class="btn icon hidden" id="attachBtn" title="Bild anhängen (nur Modelle mit Bildverständnis)">
               &#128206;<input type="file" id="attachInput" accept="image/*" hidden>

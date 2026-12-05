@@ -1,0 +1,245 @@
+"""Kleiner Bild-Server um openvino_genai.Text2ImagePipeline (Text → Bild) und Image2ImagePipeline (Bild → Bild).
+
+Endpunkte:
+  GET  /health            200 = bereit, 503 = lädt, 500 = Fehler (JSON {"error": ...})
+  GET  /info              Modellart und Standardwerte (Schritte, Grösse, Guidance)
+  POST /v1/images/stream  {"prompt", "negative_prompt", "width", "height", "steps", "seed", "guidance",
+                           "image": <data-URL für Bild → Bild>, "strength"} -> Server-Sent Events:
+                          {"type": "progress", "step": i, "total": n} ... {"type": "image", "png": <base64>, ...}
+  POST /v1/cancel         laufende Erzeugung abbrechen
+
+Unterstützt (OpenVINO GenAI): Stable Diffusion 1.5/2.x, LCM, SDXL, SD3, FLUX u. a. - Ordner mit model_index.json.
+Start (vom Webserver als Unterprozess):
+  python -m app.image_server --model <ordner> --device GPU --port 8782 --cache-dir cache/openvino/GPU/image
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import io
+import json
+import logging
+import os
+import queue
+import threading
+import time
+import traceback
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+log = logging.getLogger("image_server")
+
+STATE: dict[str, Any] = {"status": "loading", "error": None, "t2i": None, "i2i": None, "name": "", "device": "",
+                         "cls": "", "loaded_at": None, "model": "", "cfg": {}}
+GEN_LOCK = threading.Lock()
+CURRENT_CANCEL: dict[str, threading.Event | None] = {"ev": None}
+
+app = FastAPI(title="LocalAI Bild-Server")
+
+
+def defaults(cls: str) -> dict[str, Any]:
+    """Sinnvolle Standardwerte je Modellart (Schritte, Grösse, Guidance)."""
+    c = cls.lower()
+    if "latentconsistency" in c or "lcm" in c:
+        return {"steps": 4, "size": 512, "guidance": 8.0, "negative": False}
+    if "flux" in c:
+        return {"steps": 4, "size": 1024, "guidance": 0.0, "negative": False}
+    if "xl" in c:
+        return {"steps": 25, "size": 1024, "guidance": 7.0, "negative": True}
+    if "stablediffusion3" in c:
+        return {"steps": 28, "size": 1024, "guidance": 7.0, "negative": True}
+    return {"steps": 25, "size": 512, "guidance": 7.5, "negative": True}
+
+
+def load_pipeline(args: argparse.Namespace) -> None:
+    t0 = time.time()
+    try:
+        import openvino_genai as ov_genai
+
+        try:
+            with open(os.path.join(args.model, "model_index.json"), encoding="utf-8") as f:
+                STATE["cls"] = str(json.load(f).get("_class_name") or "")
+        except (OSError, ValueError):
+            STATE["cls"] = ""
+        if "turbo" in os.path.basename(args.model.rstrip("/\\")).lower():
+            STATE["cfg"] = {"steps": 2, "size": 512, "guidance": 0.0, "negative": False}
+        else:
+            STATE["cfg"] = defaults(STATE["cls"])
+        props: dict[str, Any] = {}
+        if not args.device.upper().startswith("CPU"):
+            os.makedirs(args.cache_dir, exist_ok=True)
+            props["CACHE_DIR"] = args.cache_dir
+        log.info("Lade %s (%s) auf %s ...", args.model, STATE["cls"] or "?", args.device)
+        STATE["props"] = props
+        STATE["t2i"] = ov_genai.Text2ImagePipeline(args.model, args.device, **props)
+        STATE["status"] = "ready"
+        STATE["loaded_at"] = time.time()
+        log.info("Bildmodell geladen in %.1f s", time.time() - t0)
+    except Exception as exc:  # noqa: BLE001
+        STATE["status"] = "error"
+        STATE["error"] = f"{type(exc).__name__}: {exc}"
+        log.error("Laden fehlgeschlagen:\n%s", traceback.format_exc())
+        threading.Timer(3.0, lambda: os._exit(3)).start()
+
+
+def _image_to_tensor(data_url: str, width: int, height: int) -> Any:
+    import numpy as np
+    import openvino as ov
+    from PIL import Image
+
+    raw = data_url.split(",", 1)[1] if data_url.startswith("data:") else data_url
+    img = Image.open(io.BytesIO(base64.b64decode(raw))).convert("RGB")
+    img = img.resize((width, height), Image.LANCZOS)
+    arr = np.array(img, dtype=np.uint8)[None]  # 1 x H x W x 3
+    return ov.Tensor(arr)
+
+
+def _to_png(tensor: Any) -> bytes:
+    import numpy as np
+    from PIL import Image
+
+    arr = np.asarray(tensor.data)
+    if arr.ndim == 4:
+        arr = arr[0]
+    buf = io.BytesIO()
+    Image.fromarray(arr.astype("uint8")).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _round8(v: Any, default: int) -> int:
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        n = default
+    return max(256, min(2048, n // 64 * 64))
+
+
+def _worker(body: dict[str, Any], q: "queue.Queue[tuple[str, Any]]", cancel_ev: threading.Event) -> None:
+    import openvino_genai as ov_genai
+
+    with GEN_LOCK:  # eine Erzeugung nach der anderen (weitere Anfragen warten)
+        if cancel_ev.is_set():
+            q.put(("done", {"stopped": True}))
+            return
+        CURRENT_CANCEL["ev"] = cancel_ev
+        t0 = time.time()
+        try:
+            d = STATE["cfg"]
+            width = _round8(body.get("width"), d["size"])
+            height = _round8(body.get("height"), d["size"])
+            steps = max(1, min(150, int(body.get("steps") or d["steps"])))
+            seed = body.get("seed")
+            seed = int(seed) if seed not in (None, "", -1, "-1") else int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF
+            kw: dict[str, Any] = {"width": width, "height": height, "num_inference_steps": steps,
+                                  "rng_seed": seed}
+            g = body.get("guidance")
+            kw["guidance_scale"] = float(g) if g not in (None, "") else float(d["guidance"])
+            neg = str(body.get("negative_prompt") or "").strip()
+            if neg and d.get("negative"):
+                kw["negative_prompt"] = neg
+            prompt = str(body.get("prompt") or "").strip()
+            total = {"n": steps}
+
+            def callback(step: int, num_steps: int, _latent: Any) -> bool:
+                total["n"] = num_steps
+                q.put(("progress", {"step": step + 1, "total": num_steps}))
+                return cancel_ev.is_set()  # True = abbrechen
+
+            kw["callback"] = callback
+            if body.get("image"):
+                if STATE["i2i"] is None:
+                    q.put(("progress", {"step": 0, "total": steps, "stage": "Bild → Bild vorbereiten"}))
+                    STATE["i2i"] = ov_genai.Image2ImagePipeline(STATE["model"], STATE["device"],
+                                                                 **(STATE.get("props") or {}))
+                img = _image_to_tensor(str(body["image"]), width, height)
+                kw["strength"] = max(0.05, min(1.0, float(body.get("strength") or 0.6)))
+                kw.pop("width"), kw.pop("height")
+                out = STATE["i2i"].generate(prompt, img, **kw)
+            else:
+                out = STATE["t2i"].generate(prompt, **kw)
+            if cancel_ev.is_set():
+                q.put(("done", {"stopped": True}))
+                return
+            png = _to_png(out)
+            q.put(("image", {"png": base64.b64encode(png).decode("ascii"), "width": width, "height": height,
+                             "steps": total["n"], "seed": seed, "guidance": kw["guidance_scale"],
+                             "seconds": round(time.time() - t0, 2)}))
+            q.put(("done", {"stopped": False}))
+        except Exception as exc:  # noqa: BLE001
+            log.error("Bild-Erzeugung fehlgeschlagen:\n%s", traceback.format_exc())
+            q.put(("error", f"{type(exc).__name__}: {exc}"))
+        finally:
+            CURRENT_CANCEL["ev"] = None
+
+
+@app.get("/health")
+def health() -> JSONResponse:
+    if STATE["status"] == "ready":
+        return JSONResponse({"status": "ok"})
+    if STATE["status"] == "error":
+        return JSONResponse({"status": "error", "error": STATE["error"]}, status_code=500)
+    return JSONResponse({"status": "loading"}, status_code=503)
+
+
+@app.get("/info")
+def info() -> dict[str, Any]:
+    return {"kind": "image", "class": STATE["cls"], "defaults": STATE["cfg"], "name": STATE["name"],
+            "device": STATE["device"], "image_to_image": True}
+
+
+@app.post("/v1/cancel")
+def cancel() -> dict[str, Any]:
+    ev = CURRENT_CANCEL["ev"]
+    if ev:
+        ev.set()
+    return {"ok": True}
+
+
+@app.post("/v1/images/stream")
+async def images_stream(request: Request) -> Any:
+    if STATE["status"] != "ready":
+        return JSONResponse({"error": {"message": "Bildmodell ist noch nicht geladen"}}, status_code=503)
+    body = await request.json()
+    q: "queue.Queue[tuple[str, Any]]" = queue.Queue()
+    cancel_ev = threading.Event()
+    threading.Thread(target=_worker, args=(body, q, cancel_ev), daemon=True).start()
+    loop = asyncio.get_running_loop()
+
+    async def gen() -> Any:
+        try:
+            while True:
+                kind, val = await loop.run_in_executor(None, q.get)
+                if kind == "error":
+                    yield "data: " + json.dumps({"type": "error", "message": val}, ensure_ascii=False) + "\n\n"
+                    break
+                yield "data: " + json.dumps({"type": kind, **val}, ensure_ascii=False) + "\n\n"
+                if kind == "done":
+                    break
+        finally:
+            cancel_ev.set()  # Client weg oder fertig -> Erzeugung stoppen
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--device", default="CPU")
+    ap.add_argument("--port", type=int, required=True)
+    ap.add_argument("--cache-dir", default="cache/openvino")
+    ap.add_argument("--name", default="")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    STATE["name"] = args.name or os.path.basename(args.model.rstrip("/\\"))
+    STATE["device"] = args.device
+    STATE["model"] = args.model
+    threading.Thread(target=load_pipeline, args=(args,), daemon=True).start()
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

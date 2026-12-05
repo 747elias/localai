@@ -130,7 +130,7 @@ class Engine:
                 "ctx": None, "ngl": None, "port": None, "pid": None, "error": None, "error_detail": None,
                 "started_at": None, "ready_at": None, "vision": False, "engine": None, "ssd": None,
                 "progress": None, "stage": "", "eta": None, "eta_note": "", "reasoning": None,
-                "size": 0, "stopped_by_watchdog": False}
+                "size": 0, "stopped_by_watchdog": False, "kind": "chat", "image": None}
 
     # ------------------------------------------------------------------ public
     def status(self) -> dict[str, Any]:
@@ -221,7 +221,8 @@ class Engine:
             self.state.update({"state": "loading", "model_id": model["id"], "model_name": model["name"],
                                "format": model["format"], "device": device, "ctx": ctx,
                                "ngl": ngl, "started_at": time.time(), "ssd": ssd,
-                               "size": int(model.get("size") or 0), "stage": "Engine starten"})
+                               "size": int(model.get("size") or 0), "stage": "Engine starten",
+                               "kind": model.get("kind") or "chat"})
         threading.Thread(target=self._load_worker, args=(gen, model, device, ctx, ngl, use_mmproj, ssd),
                          daemon=True, name="engine-load").start()
 
@@ -277,8 +278,12 @@ class Engine:
         # OpenVINO
         ov_dev = devices.ov_device_id(device)
         cache = OV_CACHE_DIR / device.split(".")[0]
-        cmd = [python_exe(), "-m", "app.ov_server", "--model", model["path"], "--device", ov_dev,
-               "--port", str(port), "--ctx", str(ctx), "--cache-dir", str(cache), "--name", model["name"]]
+        if model.get("kind") == "image":
+            cmd = [python_exe(), "-m", "app.image_server", "--model", model["path"], "--device", ov_dev,
+                   "--port", str(port), "--cache-dir", str(cache / "image"), "--name", model["name"]]
+        else:
+            cmd = [python_exe(), "-m", "app.ov_server", "--model", model["path"], "--device", ov_dev,
+                   "--port", str(port), "--ctx", str(ctx), "--cache-dir", str(cache), "--name", model["name"]]
         env["HF_HOME"] = str(HF_HOME_DIR)
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
@@ -411,7 +416,18 @@ class Engine:
                 time.sleep(0.5)
 
     def _read_caps(self, gen: int, port: int) -> None:
-        """Was kann das Modell beim Denken (Thinking)? Aus der Chat-Vorlage (/props)."""
+        """Was kann das Modell beim Denken (Thinking)? Aus der Chat-Vorlage (/props).
+        Bildmodelle: Standardwerte (Schritte, Grösse, Guidance) aus /info."""
+        if self.state.get("kind") == "image":
+            try:
+                info = httpx.get(f"http://127.0.0.1:{port}/info", timeout=5, trust_env=False).json()
+            except (httpx.HTTPError, ValueError):
+                info = {}
+            with self._lock:
+                if gen == self._gen:
+                    self.state["image"] = {"defaults": info.get("defaults") or {}, "class": info.get("class") or "",
+                                           "image_to_image": bool(info.get("image_to_image"))}
+            return
         try:
             r = httpx.get(f"http://127.0.0.1:{port}/props", timeout=5, trust_env=False)
             d = r.json() if r.status_code == 200 else {}
@@ -498,13 +514,15 @@ class EngineManager:
         with self._lock:
             return sorted(self.engines.values(), key=lambda e: e.state.get("started_at") or 0)
 
-    def get(self, model_id: str | None = None) -> Engine | None:
-        """Engine eines Modells; ohne ID: die zuletzt benutzte bereite (sonst irgendeine)."""
+    def get(self, model_id: str | None = None, chat_only: bool = False) -> Engine | None:
+        """Engine eines Modells; ohne ID: die zuletzt benutzte bereite (sonst irgendeine).
+        chat_only: Bildmodelle auslassen (z. B. zum Glätten von Diktaten)."""
         with self._lock:
             if model_id:
                 return self.engines.get(model_id)
-            ready = [e for e in self.engines.values() if e.state["state"] == "ready"]
-            pool = ready or list(self.engines.values())
+            cand = [e for e in self.engines.values() if not (chat_only and e.state.get("kind") == "image")]
+            ready = [e for e in cand if e.state["state"] == "ready"]
+            pool = ready or cand
             return max(pool, key=lambda e: e.last_used) if pool else None
 
     def used_ports(self, me: Engine | None = None) -> set[int]:

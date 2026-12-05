@@ -10,6 +10,7 @@ dependencies = [
     "psutil>=6.0",
     "huggingface-hub>=0.26",
     "openvino-genai>=2025.3",
+    "pillow>=10",
     "msvc-runtime; sys_platform == 'win32'",
     "pynput>=1.7; sys_platform == 'win32'",
     "sounddevice>=0.4; sys_platform == 'win32'",

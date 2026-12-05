@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -21,7 +22,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import APP_VERSION, config, devices, engines, hf, models, monitor, proc, runner, selftest, selfupdate, stats, voice
-from .paths import IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, OV_DIR, ROOT, STATIC_DIR, ensure_dirs, find_uv
+from .paths import (DATA_DIR, IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, OV_DIR, ROOT, STATIC_DIR, ensure_dirs,
+                    find_uv)
 
 log = logging.getLogger("localai.server")
 
@@ -154,7 +156,10 @@ def list_models() -> dict[str, Any]:
         st = sts.get(m["id"]) or {}
         avail_m = avail + (st.get("rss") or 0)  # dieses Modell selbst neu laden: sein Speicher wird frei
         ctx = 4096 if m["format"] == "openvino" else 8192
-        need = models.ram_need(m["size"] + (m.get("mmproj_size") or 0), ctx, m["format"])
+        if m.get("kind") == "image":  # Gewichte + Zwischenergebnisse beim Erzeugen (grob)
+            need = int(m["size"] * 1.25 + 1.5 * 1024 ** 3)
+        else:
+            need = models.ram_need(m["size"] + (m.get("mmproj_size") or 0), ctx, m["format"])
         m["ram_need"] = need
         m["ram_light"] = models.ram_light(need, avail_m)
         if m["format"] == "gguf":
@@ -177,7 +182,7 @@ def load_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         raise HTTPException(404, "Modell nicht gefunden.")
     if not m.get("complete", True):
         raise HTTPException(400, "Das Modell ist unvollständig (es fehlen Teildateien). Bitte erneut herunterladen.")
-    allowed = ["CPU", "GPU"] if m["format"] == "gguf" else ["CPU", "GPU", "NPU"]
+    allowed = ["CPU", "GPU"] if m["format"] == "gguf" or m.get("kind") == "image" else ["CPU", "GPU", "NPU"]
     device = str(payload.get("device") or default_device(m["format"])).upper()
     if device not in allowed:
         raise HTTPException(400, f"Gerät {device} ist für dieses Format nicht möglich.")
@@ -565,6 +570,8 @@ async def chat(payload: dict[str, Any] = Body(...)) -> Any:
             msg = "Kein Modell geladen. Bitte unter \"Meine Modelle\" ein Modell laden."
         raise HTTPException(409, msg)
     eng.last_used = time.time()
+    if eng.state.get("kind") == "image":
+        return _start_image_job(eng, base, payload)
     messages = payload.get("messages") or []
     body: dict[str, Any] = {"messages": messages, "stream": True,
                             "stream_options": {"include_usage": True}}
@@ -586,6 +593,150 @@ async def chat(payload: dict[str, Any] = Body(...)) -> Any:
     CHAT_JOBS[jid] = job
     job.task = asyncio.create_task(_produce(job, base, body, ms["format"]))
     return _stream(job, 0)
+
+
+# --------------------------------------------------------------------------- Bilder erzeugen (Text → Bild, Bild → Bild)
+IMAGES_DIR = DATA_DIR / "images"  # erzeugte Bilder (Laufzeitdaten, bleiben bei Updates erhalten)
+IMAGE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}\.png$")
+
+
+def _start_image_job(eng: Any, base: str, payload: dict[str, Any]) -> StreamingResponse:
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:  # Fallback: letzte Nachricht des Nutzers
+        for m in reversed(payload.get("messages") or []):
+            if m.get("role") == "user":
+                c = m.get("content")
+                prompt = c if isinstance(c, str) else " ".join(
+                    p.get("text", "") for p in (c or []) if isinstance(p, dict) and p.get("type") == "text")
+                break
+    prompt = prompt.strip()
+    if not prompt:
+        raise HTTPException(400, "Bitte beschreiben, was auf dem Bild zu sehen sein soll.")
+    opts = payload.get("image_opts") if isinstance(payload.get("image_opts"), dict) else {}
+    req: dict[str, Any] = {"prompt": prompt[:2000]}
+    for k in ("width", "height", "steps", "seed", "guidance", "negative_prompt", "strength"):
+        if opts.get(k) not in (None, ""):
+            req[k] = opts[k]
+    img = payload.get("image")
+    if isinstance(img, str) and img.startswith("data:image/"):
+        req["image"] = img
+    jid = str(payload.get("job_id") or "")
+    if not JOB_ID_RE.match(jid):
+        jid = uuid.uuid4().hex[:16]
+    if jid in CHAT_JOBS:
+        return _stream(CHAT_JOBS[jid], 0)
+    _prune_chat_jobs()
+    ms = eng.state
+    job = ChatJob(jid, str(payload.get("chat_id") or ""),
+                  {"id": ms.get("model_id"), "device": ms.get("device"), "ssd": False,
+                   "name": ms.get("model_name"), "base": base, "format": ms.get("format"), "kind": "image"})
+    CHAT_JOBS[jid] = job
+    job.task = asyncio.create_task(_produce_image(job, base, req))
+    return _stream(job, 0)
+
+
+async def _produce_image(job: ChatJob, base: str, req: dict[str, Any]) -> None:
+    stop_ev = job.stop_ev
+    ACTIVE_CHATS.add(stop_ev)
+    t0 = time.perf_counter()
+    stopped = False
+    got_image = False
+
+    async def watch_stop() -> None:  # Stopp-Knopf -> Erzeugung im Bild-Server abbrechen
+        await stop_ev.wait()
+        try:
+            async with httpx.AsyncClient(timeout=3, trust_env=False) as c:
+                await c.post(base + "/v1/cancel")
+        except httpx.HTTPError:
+            pass
+
+    watcher = asyncio.create_task(watch_stop())
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5), trust_env=False) as client:
+            async with client.stream("POST", base + "/v1/images/stream", json=req) as r:
+                if r.status_code != 200:
+                    raw = (await r.aread()).decode("utf-8", "replace")
+                    try:
+                        err = json.loads(raw).get("error")
+                        err = err.get("message") if isinstance(err, dict) else err
+                    except (ValueError, AttributeError):
+                        err = raw
+                    job.push({"type": "error", "message": str(err or raw)[:500]})
+                    return
+                async for line in r.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        ev = json.loads(line[5:])
+                    except ValueError:
+                        continue
+                    typ = ev.get("type")
+                    if typ == "progress":
+                        job.push({"type": "progress", "step": ev.get("step"), "total": ev.get("total"),
+                                  "stage": ev.get("stage") or ""})
+                    elif typ == "image":
+                        IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+                        name = f"{job.id}.png"
+                        (IMAGES_DIR / name).write_bytes(base64.b64decode(ev.get("png") or ""))
+                        got_image = True
+                        job.push({"type": "image", "url": f"/api/images/{name}",
+                                  "width": ev.get("width"), "height": ev.get("height"), "steps": ev.get("steps"),
+                                  "seed": ev.get("seed"), "guidance": ev.get("guidance"),
+                                  "seconds": ev.get("seconds"), "prompt": req["prompt"],
+                                  "image_to_image": bool(req.get("image"))})
+                    elif typ == "error":
+                        job.push({"type": "error", "message": _friendly_image_error(str(ev.get("message") or ""))})
+                        return
+                    elif typ == "done":
+                        stopped = bool(ev.get("stopped")) or stop_ev.is_set()
+                        break
+        job.push({"type": "done", "stopped": stopped and not got_image,
+                  "stats": {"tokens": 0, "ttft": None, "tps": None, "total": time.perf_counter() - t0,
+                            "image": got_image}})
+    except httpx.HTTPError as exc:
+        log.warning("Verbindung zum Bild-Server verloren: %s", exc)
+        job.push({"type": "error", "message": "Verbindung zum Bildmodell verloren. Ist das Modell noch geladen?"})
+    except asyncio.CancelledError:
+        if job.user_cancel:
+            job.push({"type": "done", "stopped": True, "stats": {"tokens": 0, "ttft": None, "tps": None,
+                                                                 "total": time.perf_counter() - t0}})
+            return
+        job.push({"type": "error", "message": "Der Server wurde beendet."})
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Bild-Fehler")
+        job.push({"type": "error", "message": f"Unerwarteter Fehler: {exc}"})
+    finally:
+        watcher.cancel()
+        ACTIVE_CHATS.discard(stop_ev)
+        job.finish()
+
+
+def _friendly_image_error(msg: str) -> str:
+    low = msg.lower()
+    if "out of memory" in low or "bad_alloc" in low or "failed to allocate" in low:
+        return "Nicht genug Speicher für dieses Bild. Kleinere Bildgrösse wählen oder ein anderes Modell entladen."
+    return "Das Bild konnte nicht erzeugt werden: " + msg[:400]
+
+
+@app.get("/api/images/{name}")
+def get_image(name: str) -> Any:
+    from fastapi.responses import FileResponse
+    if not IMAGE_NAME_RE.match(name) or not (IMAGES_DIR / name).is_file():
+        raise HTTPException(404, "Bild nicht gefunden (gelöscht?).")
+    return FileResponse(IMAGES_DIR / name, media_type="image/png", headers={"Cache-Control": "max-age=86400"})
+
+
+@app.post("/api/images/delete")
+def delete_images(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Erzeugte Bilder löschen (z. B. wenn der Chat gelöscht wird): {"names": ["<job>.png", ...]}."""
+    n = 0
+    for name in payload.get("names") or []:
+        name = str(name).rsplit("/", 1)[-1]
+        if IMAGE_NAME_RE.match(name) and (IMAGES_DIR / name).is_file():
+            (IMAGES_DIR / name).unlink(missing_ok=True)
+            n += 1
+    return {"ok": True, "deleted": n}
 
 
 @app.get("/api/chat/jobs")
@@ -771,7 +922,7 @@ def _polish_ok(orig: str, out: str) -> bool:
 async def voice_polish(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     """Diktat mit dem (zuletzt benutzten) geladenen Chat-Modell glätten. Ohne Modell: Text unverändert."""
     text = str(payload.get("text") or "")
-    eng = manager.get()
+    eng = manager.get(chat_only=True)
     base = eng.base_url() if eng else None
     if not text.strip() or not base:
         return {"text": text, "polished": False}

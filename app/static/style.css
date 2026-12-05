@@ -83,6 +83,7 @@ input[type=checkbox] { accent-color: var(--accent); }
 label { display: block; color: var(--muted); font-size: 13px; }
 label input, label textarea, label select { display: block; width: 100%; margin-top: 4px; color: var(--text); }
 label.row input { display: inline; width: auto; margin: 0; }
+[hidden], input[type=file][hidden] { display: none !important; }
 
 /* ---------- Tabs ---------- */
 .tabs { display: flex; gap: 4px; padding: 0 18px; background: var(--bg2); border-bottom: 1px solid var(--border); }
@@ -235,6 +236,23 @@ table.files tr.suggested td { background: #232046; }
 .composer textarea { flex: 1; resize: none; max-height: 220px; min-height: 40px; }
 .attach-preview { margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
 .attach-preview img { max-height: 70px; border-radius: 6px; }
+/* Bilder erzeugen */
+.img-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 8px; font-size: 13px; color: var(--muted); }
+.img-opts label { display: flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap; }
+.img-opts label.grow { flex: 1; min-width: 180px; }
+.img-opts select, .img-opts input { margin: 0; padding: 3px 6px; font-size: 13px; width: auto; }
+.img-opts input[type=number] { width: 78px; }
+.img-opts input[type=text] { flex: 1; min-width: 120px; }
+.img-opts input[type=range] { width: 110px; }
+.img-opts-title { color: var(--text); font-weight: 600; }
+.gen-img { display: block; max-width: min(100%, 512px); max-height: 640px; border-radius: 10px; border: 1px solid var(--border); cursor: zoom-in; background: #0b0d12; }
+.gen-img-actions { display: flex; gap: 12px; margin-top: 6px; font-size: 12.5px; }
+.gen-prompt { color: var(--muted); font-size: 12.5px; margin-bottom: 8px; font-style: italic; }
+.img-progress { display: flex; flex-direction: column; gap: 6px; max-width: 420px; }
+.img-progress .bar { height: 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.img-progress .bar span { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+.img-placeholder { width: 256px; max-width: 100%; aspect-ratio: 1; border-radius: 10px; border: 1px dashed var(--border); background: linear-gradient(110deg, var(--panel2) 30%, var(--panel) 50%, var(--panel2) 70%); background-size: 200% 100%; animation: shimmer 1.4s linear infinite; }
+@keyframes shimmer { to { background-position: -200% 0; } }
 
 /* Markdown */
 .md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }

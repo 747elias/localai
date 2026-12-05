@@ -291,7 +291,8 @@ class Downloader:
                 raise DownloadError("404 not found: " + ", ".join(missing))
             selected = [(w, sizes[w]) for w in wanted]
         else:
-            selected = [(f["path"], f["size"]) for f in all_files]
+            # Bildmodelle (diffusers): der "safety_checker" (ca. 1,2 GB) wird von OpenVINO GenAI nicht benutzt
+            selected = [(f["path"], f["size"]) for f in all_files if not f["path"].startswith("safety_checker/")]
         self.total = sum(s for _, s in selected)
         part_dir = self.dest / ".cache" / "parts"
         part_dir.mkdir(parents=True, exist_ok=True)

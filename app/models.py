@@ -288,6 +288,23 @@ def _repo_label(folder: Path, base: Path) -> str:
     return rel[0].replace("--", "/", 1) if rel else folder.name
 
 
+IMAGE_CLASS_LABELS = {
+    "LatentConsistencyModelPipeline": "LCM (Stable Diffusion, sehr schnell)",
+    "StableDiffusionPipeline": "Stable Diffusion",
+    "StableDiffusionXLPipeline": "Stable Diffusion XL",
+    "StableDiffusion3Pipeline": "Stable Diffusion 3",
+    "FluxPipeline": "FLUX",
+}
+
+
+def _ov_name_quant(name: str) -> str:
+    n = name.lower()
+    for q in ("int4", "int8", "fp16", "fp32", "nf4"):
+        if q in n:
+            return q.upper()
+    return "?"
+
+
 def scan() -> list[dict[str, Any]]:
     models: list[dict[str, Any]] = []
     GGUF_DIR.mkdir(parents=True, exist_ok=True)
@@ -356,11 +373,63 @@ def scan() -> list[dict[str, Any]]:
                 "added": max(p.stat().st_mtime for p in parts),
             })
 
+    # ---- Bildmodelle (OpenVINO, diffusers-Ordner mit model_index.json: text_encoder/, unet/ bzw.
+    #      transformer/, vae_decoder/ ...) - ein Eintrag pro Modell, laufen mit image_server.py
+    image_dirs: list[Path] = []
+    for idx in sorted(OV_DIR.rglob("model_index.json")):
+        folder = idx.parent
+        if ".cache" in folder.parts:
+            continue
+        top = OV_DIR / folder.relative_to(OV_DIR).parts[0]
+        if (top / DOWNLOAD_MARKER).exists() or not any(folder.glob("*/openvino_model.xml")):
+            continue
+        image_dirs.append(folder)
+        try:
+            cls = str(json.loads(idx.read_text(encoding="utf-8")).get("_class_name") or "")
+        except (OSError, ValueError):
+            cls = ""
+        core = next((folder / s for s in ("transformer", "unet") if (folder / s / "openvino_model.xml").exists()),
+                    None)
+        q = ov_quant_info(core) if core else {"label": "?", "mode": None, "group_size": None, "npu": "unknown"}
+        if q["label"] in ("?", "") or q["label"].lower().startswith("unbekannt"):
+            q = dict(q, label=_ov_name_quant(folder.name))
+        name = _repo_label(top, OV_DIR).split("/")[-1] if folder == top else folder.name
+        size = _dir_size(folder)
+        models.append({
+            "id": "openvino:" + folder.relative_to(OV_DIR).as_posix(),
+            "format": "openvino",
+            "kind": "image",
+            "image_class": cls,
+            "name": name,
+            "repo": _repo_label(top, OV_DIR),
+            "path": str(folder),
+            "folder": str(top),
+            "files": [],
+            "parts": 1,
+            "complete": True,
+            "quant": q["label"],
+            "quant_mode": q.get("mode"),
+            "group_size": q.get("group_size"),
+            "npu": "unknown",
+            "npu_text": "",
+            "size": size,
+            "disk": size,
+            "added": idx.stat().st_mtime,
+            "params": params_from_name(name),
+            "mmproj": None,
+            "layers": None,
+            "context_max": None,
+            "architecture": IMAGE_CLASS_LABELS.get(cls, cls),
+            "devices": ["CPU", "GPU"],
+        })
+
     # ---- OpenVINO (jeder Ordner mit openvino_model.xml)
     for xml in sorted(OV_DIR.rglob("openvino_model.xml")):
         folder = xml.parent
         if ".cache" in folder.parts:
             continue
+        if any(d == folder or d in folder.parents for d in image_dirs):
+            continue  # Teil eines Bildmodells (text_encoder, unet, vae ...)
         top = OV_DIR / folder.relative_to(OV_DIR).parts[0]
         if (top / DOWNLOAD_MARKER).exists():
             continue

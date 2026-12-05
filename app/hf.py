@@ -45,6 +45,13 @@ RECOMMENDED: list[dict[str, Any]] = [
     {"repo": "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF", "kind": "gguf", "device": "CPU", "quant": "Q4_K_M",
      "title": "Qwen3 30B-A3B (MoE, CPU)", "size_hint": "18,6 GB",
      "why": "Mixture-of-Experts: nur ~3B aktive Parameter pro Token - schnell auf der CPU, braucht ~20 GB RAM."},
+    {"repo": "OpenVINO/LCM_Dreamshaper_v7-int8-ov", "kind": "openvino", "device": "GPU",
+     "title": "🎨 LCM Dreamshaper v7 (Bilder, schnell)", "size_hint": "1,1 GB",
+     "why": "Erzeugt im Chat Bilder aus einer Beschreibung - nur 4 Schritte, 512 × 512. Gemessen: ca. 12 s pro Bild "
+            "auf der CPU, auf der GPU schneller."},
+    {"repo": "OpenVINO/stable-diffusion-xl-base-1.0-int8-ov", "kind": "openvino", "device": "GPU",
+     "title": "🎨 Stable Diffusion XL (Bilder, Qualität)", "size_hint": "3,5 GB",
+     "why": "Detailliertere Bilder in 1024 × 1024, aber deutlich langsamer (25 Schritte) - am besten auf der GPU."},
 ]
 
 
@@ -162,13 +169,27 @@ def _is_chat(kind: str, pipe: str, arch: str, repo: str, cfg_arch: str = "") -> 
     return True
 
 
-def _type_ok(typ: str, pipe: str, chat_ok: bool) -> bool:
+_IMAGE_NAME = re.compile(r"(stable-diffusion|sdxl|sd-?turbo|sd3|lcm|dreamshaper|flux\.1|flux-1|z-image|qwen-image)")
+_NOT_IMAGE_NAME = re.compile(r"(controlnet|inpaint|video|vae|clip|upscal|lora|flux\.2|flux2|kontext|edit)")
+
+
+def _is_image(kind: str, pipe: str, repo: str) -> bool:
+    """Bildmodell, das LocalAI im Chat nutzen kann (OpenVINO GenAI Text2ImagePipeline)."""
+    low = repo.lower()
+    if kind != "openvino" or _NOT_IMAGE_NAME.search(low):
+        return False
+    return pipe in ("text-to-image", "image-to-image") or bool(_IMAGE_NAME.search(low))
+
+
+def _type_ok(typ: str, pipe: str, chat_ok: bool, image_ok: bool = False) -> bool:
     if typ == "chat":
         return chat_ok
     if typ == "text":
         return chat_ok and pipe in ("", "text-generation", "text2text-generation", "conversational")
     if typ == "all":
         return True
+    if typ == "t2i" and image_ok and pipe in ("", "text-to-image"):
+        return True  # viele OpenVINO-Bildmodelle (z. B. LCM, SD 1.5) haben keinen Typ auf Hugging Face
     return pipe in (TYPES.get(typ) or {}).get("pipes", [])
 
 
@@ -208,14 +229,15 @@ def _enrich(m: dict[str, Any], kind: str, avail: int) -> dict[str, Any]:
     cfg_arch = ((m.get("config") or {}).get("architectures") or [""])[0] or ""
     chat_ok = _is_chat(kind, pipe, arch, repo, cfg_arch)
     speech_ok = kind == "openvino" and ("whisper" in repo.lower() or cfg_arch == "WhisperForConditionalGeneration")
+    image_ok = _is_image(kind, pipe, repo)
     out: dict[str, Any] = {
         "id": repo, "author": repo.split("/")[0],
         "downloads": m.get("downloads", 0), "likes": m.get("likes", 0),
         "lastModified": m.get("lastModified"), "createdAt": m.get("createdAt"),
         "gated": bool(m.get("gated")), "pipeline": pipe,
-        "type_label": PIPE_LABEL.get(pipe, pipe) if pipe else ("Text → Text" if chat_ok else (
+        "type_label": PIPE_LABEL.get(pipe, pipe) if pipe else ("Text → Text" if chat_ok else "Text → Bild" if image_ok else (
             "Bild + Text → Text" if _VLM_NAME.search(repo.lower()) else "unbekannt")),
-        "chat_ok": chat_ok, "speech_ok": speech_ok, "params": pinfo, "moe": moe, "arch": arch,
+        "chat_ok": chat_ok, "speech_ok": speech_ok, "image_ok": image_ok, "params": pinfo, "moe": moe, "arch": arch,
         "ctx": g.get("context_length"), "license": _license(tags),
         "trusted": repo.split("/")[0] in TRUSTED,
         "npu_hint": kind == "openvino" and ("int4-cw" in repo.lower() or "int4_cw" in repo.lower()),
@@ -243,7 +265,7 @@ def _passes(r: dict[str, Any], f: dict[str, Any], kind: str) -> bool:
     if f.get("hide_tests", True) and re.search(r"(tiny[-_]?random|random[-_]tiny|-random$|testing-|^hf-internal-testing/)",
                                                r["id"].lower()):
         return False  # Testmodelle mit Zufallsgewichten
-    if not _type_ok(f.get("type") or "chat", r["pipeline"], r["chat_ok"]):
+    if not _type_ok(f.get("type") or "chat", r["pipeline"], r["chat_ok"], r.get("image_ok", False)):
         return False
     p = r["params"] or {}
     if f.get("pmin") is not None or f.get("pmax") is not None:
@@ -329,6 +351,14 @@ def search(q: str, kind: str, sort: str = "downloads", filters: dict[str, Any] |
         if not cursor.startswith(url + "?"):
             raise HFError("Ungültige Fortsetzung der Suche.", 400)
         streams = [(cursor, None)]
+    elif kind == "openvino" and typ == "t2i":
+        # Viele OpenVINO-Bildmodelle (LCM, SD 1.5 ...) haben auf Hugging Face keinen Typ -> zusätzlich nach
+        # bekannten Namen suchen (bzw. mit Suchbegriff ohne Typ-Filter) und hier aussortieren
+        if q.strip():
+            streams = [(url, base)]
+        else:
+            streams = [(url, base + [("pipeline_tag", "text-to-image")])] + \
+                [(url, base + [("search", s)]) for s in ("stable-diffusion", "LCM", "dreamshaper")]
     elif pipes and len(pipes) > 1:
         streams = [(url, base + [("pipeline_tag", pp)]) for pp in pipes]
     else:
@@ -439,12 +469,18 @@ def repo_files(repo: str, kind: str) -> dict[str, Any]:
         is_vlm = any("openvino_language_model.xml" in n or "vision_embeddings" in n for n in names)
         is_speech = any(n.endswith("openvino_encoder_model.xml") for n in names) and \
             any(n.endswith("openvino_decoder_model.xml") for n in names)
+        is_image = "model_index.json" in names and has_xml
+        if is_image:  # der safety_checker wird nicht heruntergeladen (von OpenVINO GenAI nicht benutzt)
+            total -= sum(int((f.get("lfs") or {}).get("size") or f.get("size") or 0) for f in files
+                         if f["path"].startswith("safety_checker/"))
         rating = models.npu_rating("", None, repo)
+        ok = (has_xml and not is_vlm) or is_speech or is_image
         res["entries"] = [{"id": "__all__", "name": repo.split("/")[-1], "files": [], "size": total,
                            "quant": _ov_quant_from_name(repo), "parts": len(files), "complete": True,
-                           "npu": rating, "npu_text": models.NPU_TEXT[rating],
-                           "supported": (has_xml and not is_vlm) or is_speech, "speech": is_speech,
-                           "unsupported_reason": "" if (has_xml and not is_vlm) or is_speech else (
+                           "npu": "unknown" if is_image else rating,
+                           "npu_text": "Bildmodelle laufen auf CPU oder GPU" if is_image else models.NPU_TEXT[rating],
+                           "supported": ok, "speech": is_speech, "image": is_image,
+                           "unsupported_reason": "" if ok else (
                                "Bild-/Multimodal-Modell (VLM) - wird vom Chat nicht unterstützt" if is_vlm
                                else "Keine openvino_model.xml gefunden - kein OpenVINO-Textmodell")}]
         res["mmproj"] = []
