@@ -50,6 +50,10 @@ _GGUF_SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 
 _meta_cache: dict[tuple[str, float], dict[str, Any]] = {}
 
 
+_NUMBERED = ("transformer_blocks", "blocks", "layers", "double_blocks", "single_blocks", "joint_blocks",
+             "noise_refiner", "context_refiner")
+
+
 def gguf_metadata(path: Path) -> dict[str, Any]:
     """Wichtige Metadaten aus dem GGUF-Header lesen (Architektur, Layer, Kontext, Parameterzahl)."""
     try:
@@ -120,9 +124,12 @@ def gguf_metadata(path: Path) -> dict[str, Any]:
                     n_expert += cnt
                 if len(prefixes) < 400:  # Bild-/Videomodelle erkennen (z. B. "model.diffusion_model")
                     parts = name.split(".")
-                    prefixes.add(parts[0])
-                    if len(parts) > 2:
-                        prefixes.add(parts[0] + "." + parts[1])
+                    for pp in ([parts, parts[2:]] if name.startswith("model.diffusion_model.") else [parts]):
+                        if not pp:
+                            continue
+                        prefixes.add(pp[0])  # auch ohne "model.diffusion_model." (gleiche Erkennung)
+                        if len(pp) > 2 and not (pp[1].isdigit() and pp[0] in _NUMBERED):
+                            prefixes.add(pp[0] + "." + pp[1])
             tensors_ok = True
     except Exception as exc:  # noqa: BLE001
         log.debug("GGUF-Metadaten nicht lesbar (%s): %s", path, exc)

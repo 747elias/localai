@@ -188,9 +188,9 @@ Bildmodelle erzeugen im **Chat** Bilder aus einer Beschreibung, lokal auf CPU od
    * **OpenVINO**: Stable Diffusion 1.5/2/XL/3, LCM, FLUX.1 …
    * **GGUF** (läuft mit [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)):
      Stable Diffusion 1.x/2.x/XL und SD-Turbo als Einzeldatei, Z-Image (Turbo), FLUX.1 schnell/dev,
-     FLUX.2 klein. Die **Engine** und nötige **Zusatzdateien** (Textencoder, VAE) lädt LocalAI beim ersten
+     FLUX.2 klein, Qwen-Image (auch 2512) und Qwen-Image 2.1 (auch Turbo). Die **Engine** und nötige **Zusatzdateien** (Textencoder, VAE) lädt LocalAI beim ersten
      *Laden* automatisch herunter (einmalig, Fortschritt auf der Modellkarte). Die Karte zeigt vorher, was
-     fehlt und wie gross es ist. Unbekannte GGUF-Bildmodelle (z. B. SD 3.5, Qwen-Image) sind als
+     fehlt und wie gross es ist. Unbekannte GGUF-Bildmodelle (z. B. SD 3.5, Qwen-Image-Edit) sind als
      „nicht unterstützt“ markiert.
      Hier gemessen (SD-Turbo GGUF, schwache Test-CPU mit 4 Kernen): ca. 40 s pro Bild – auf dem Laptop und
      besonders auf der GPU (Vulkan) deutlich schneller.
@@ -479,7 +479,8 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   `VLMPipeline` geladen; Audio-/Omni-Modelle sind als „nicht unterstützt“ markiert.
 * **GGUF-Bilder/-Videos** (`app/sdcpp.py`, `app/sd_server.py`): GGUF-Dateien ohne Tokenizer werden anhand
   der Tensornamen erkannt (`model.diffusion_model` + VAE = SD-Einzeldatei, `double_blocks` = FLUX,
-  `cap_embedder` = Z-Image, `patch_embedding` = Wan …) und einer Modellfamilie zugeordnet. Jede Familie kennt
+  `cap_embedder` = Z-Image, `txt_in`/`img_in` = Qwen-Image, `patch_embedding` = Wan …) und einer Modellfamilie zugeordnet. GGUF-Dateien ohne Tokenizer gehen nie an llama.cpp (das könnte sie
+  nicht laden), sondern gelten als Bild-/Videomodell – unbekannte als „nicht unterstützt“. Jede Familie kennt
   ihre Standardwerte und Zusatzdateien (Textencoder/VAE von Hugging Face, `models/sd-components/`,
   Download mit Fortsetzen). `sd_server.py` installiert beim ersten Laden die passende
   stable-diffusion.cpp-Version (GitHub-Release, CPU oder Vulkan), lädt fehlende Zusatzdateien (Fortschritt

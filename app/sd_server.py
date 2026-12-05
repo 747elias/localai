@@ -173,7 +173,7 @@ def _worker(body: dict[str, Any], q: "queue.Queue[tuple[str, Any]]", cancel_ev: 
             fam = sdcpp.FAMILIES[STATE["family"]]
             d = STATE["cfg"]
             video = STATE["mode"] == "video"
-            mult = 64 if STATE["family"] in ("sd", "sdxl", "sd_turbo") else 16
+            mult = d.get("multiple") or (64 if STATE["family"] in ("sd", "sdxl", "sd_turbo") else 16)
             width = _size(body.get("width"), d.get("width") or d["size"], mult)
             height = _size(body.get("height"), d.get("height") or d["size"], mult)
             steps = max(1, min(150, int(body.get("steps") or d["steps"])))
@@ -188,6 +188,8 @@ def _worker(body: dict[str, Any], q: "queue.Queue[tuple[str, Any]]", cancel_ev: 
                 sp["guidance"]["distilled_guidance"] = float(d["distilled_guidance"])
             if d.get("flow_shift") is not None:
                 sp["flow_shift"] = float(d["flow_shift"])
+            if d.get("sigmas") and steps == d["steps"]:  # feste Schrittfolge (z. B. Qwen-Image 2.1 Turbo)
+                sp["custom_sigmas"] = list(d["sigmas"])
             req: dict[str, Any] = {"prompt": str(body.get("prompt") or "").strip(), "width": width,
                                    "height": height, "seed": seed, "sample_params": sp}
             neg = str(body.get("negative_prompt") or "").strip()
