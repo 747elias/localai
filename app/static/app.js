@@ -225,6 +225,12 @@
 
   function modelPrefs(id) { return LS.get("prefs", {})[id] || {}; }
   function setModelPref(id, k, v) { const p = LS.get("prefs", {}); p[id] = Object.assign(p[id] || {}, { [k]: v }); LS.set("prefs", p); }
+  // SSD-Modus ist nie automatisch an: frühere automatische Vorschläge einmalig zurücksetzen
+  if (!LS.get("ssdDefaultOff", false)) {
+    const all = LS.get("prefs", {});
+    Object.values(all).forEach(x => { if (x && x.ssd) x.ssd = false; });
+    LS.set("prefs", all); LS.set("ssdDefaultOff", true);
+  }
 
   // ---- Werkzeugleiste: Suche, Sortierung, Filter (wird im Browser gespeichert)
   const MF_DEFAULT = { q: "", sort: "name", format: "", device: "", pmin: "", pmax: "", tps: "", prop: "" };
@@ -447,7 +453,6 @@
         return;
       }
       const p = modelPrefs(m.id);
-      if (p.ssd === undefined && m.ram_light.level === "red") setModelPref(m.id, "ssd", true);  // Vorschlag
       const on = ssdOn(), est = ssdEstimate(), dev = devSel.value;
       const threads = navigator.hardwareConcurrency || 8;
       const tps = est ? (est.tps >= 10 ? Math.round(est.tps) : est.tps.toFixed(est.tps < 1 ? 2 : 1).replace(".", ",")) : "?";

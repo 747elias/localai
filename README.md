@@ -192,7 +192,7 @@ Ohne deine Zustimmung wird nie etwas installiert. Von Hand geht es jederzeit unt
 
 Modelle, die **grösser als der freie Arbeitsspeicher** sind (z. B. 35B-, 50B- oder 70B-Modelle), lassen
 sich trotzdem starten: In *Meine Modelle* bei einem GGUF-Modell den Schalter **„SSD-Modus“** einschalten
-(bei zu grossen Modellen ist er schon vorgeschlagen) → *Laden*. Was nicht in den RAM passt, liest llama.cpp
+(er ist nie von selbst eingeschaltet; bei zu grossen Modellen steht ein Hinweis) → *Laden*. Was nicht in den RAM passt, liest llama.cpp
 dann bei Bedarf direkt von der SSD.
 
 * **Am besten geeignet: MoE-Modelle** (Mixture of Experts, Name enthält z. B. `35B-A3B`, `30B-A3B`,
