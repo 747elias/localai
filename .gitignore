@@ -12,3 +12,7 @@ dist/
 __pycache__/
 *.pyc
 *.new
+
+# Lokale Notizen für Claude (nicht auf GitHub)
+CLAUDE.md
+.claude/
