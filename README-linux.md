@@ -96,6 +96,7 @@ Oben gibt es vier Bereiche: **Chat** (Startseite), **Meine Modelle**, **Modelle 
     1 Token/s), Anbieter (bekannte oder ein bestimmter), Lizenz, Mindest-Kontext (GGUF), aktualisiert
     innerhalb, Mindest-Downloads, ohne Freischaltung, NPU-geeignet (OpenVINO).
   * **Sortierung**: Downloads, Likes, im Trend, zuletzt aktualisiert, neueste, Parameter auf-/absteigend, Name.
+  * Beim Neuladen der Seite werden alle Filter und die Sortierung zurückgesetzt.
   * Jeder Treffer zeigt Parameter, MoE, Typ, Kontext, Lizenz und eine **Schätzung von Grösse und RAM-Bedarf**
     (GGUF: für Q4_K_M) – bei zu grossen Modellen auch das geschätzte Tempo im SSD-Modus.
     „Weitere Treffer laden“ holt die nächsten Ergebnisse.
@@ -123,12 +124,39 @@ Oben gibt es vier Bereiche: **Chat** (Startseite), **Meine Modelle**, **Modelle 
   geantwortet) oder *Maximal*. Kennt ein Modell eigene Stufen (gpt-oss: low/medium/high), werden diese
   verwendet. Das Nachdenken erscheint eingeklappt als „Gedankengang“. Chats werden im Browser
   gespeichert (localStorage).
-* **Einstellungen & System**: Hardware, „Engines aktualisieren“, LocalAI-Version, HF-Token, Diagnose, Live-Log.
+* **Einstellungen & System**: Hardware, „Engines aktualisieren“, LocalAI-Version, HF-Token, 🎤 Spracheingabe,
+  Diagnose, Live-Log.
 * **Updates**: LocalAI sucht bei jedem Start nach einer neuen Version und fragt dich – siehe „LocalAI aktualisieren“ unten.
 * **Alles stoppen** (roter Button): beendet Modelle, Downloads und den Webserver.
   Zum Neustarten wieder `start.sh` ausführen.
 * **`bash stop.sh`**: Notfall-Stopp, falls die Weboberfläche nicht mehr reagiert.
 * Wird das Terminal geschlossen oder Strg+C gedrückt, enden auch alle Modell-Prozesse automatisch.
+
+## Spracheingabe (Diktieren mit lokaler KI)
+
+Die Spracherkennung (Whisper) läuft lokal über OpenVINO auf CPU, GPU oder NPU. Nichts geht ins Internet.
+
+**Einrichten** (einmalig, unter *Einstellungen & System → 🎤 Spracheingabe*):
+
+1. Ein Spracherkennungs-Modell herunterladen: Unter *Spracheingabe* stehen drei Empfehlungen mit
+   *Herunterladen*-Knopf:
+   * **Whisper large-v3 turbo** (ca. 900 MB, beste Erkennung).
+   * **Whisper small** (280 MB).
+   * **Whisper base** (90 MB, sehr schnell).
+
+   Weitere findest du unter *Modelle finden → OpenVINO → Typ „Sprache → Text“* (Markierung „🎙 Spracheingabe“).
+   Spracherkennungs-Modelle erscheinen **nicht unter „Meine Modelle“**, nur hier in den Einstellungen.
+2. Modell, Gerät und Sprache (Standard: Deutsch) wählen.
+3. **Starten** – oder **„Beim Start von LocalAI automatisch starten“** anhaken. Startet sonst beim ersten
+   Diktat von selbst.
+
+**Benutzen:** Im Chat auf 🎤 neben dem Eingabefeld klicken, sprechen, nochmals klicken. Der Text erscheint
+im Eingabefeld. Der Browser fragt beim ersten Mal, ob er das Mikrofon benutzen darf.
+
+* Ein Tastenkürzel für alle Programme (wie unter Windows) gibt es unter Linux nicht.
+* **Eigene Wörter / Namen**: z. B. Firmennamen oder Fachbegriffe, damit sie richtig geschrieben werden.
+* **Text glätten** (optional): Das gerade geladene Chat-Modell entfernt Füllwörter und setzt Satzzeichen.
+* Protokoll: *Live-Log → Spracheingabe* bzw. `logs/voice.log`.
 
 ## Erstes Modell zum Testen
 
@@ -250,8 +278,8 @@ localai/
   models/openvino/<owner>--<repo>/...    heruntergeladene OpenVINO-Modelle
   engines/llamacpp-cpu/, engines/llamacpp-vulkan/
   cache/                OpenVINO-Kompilate (GPU/NPU) und Hugging-Face-Zwischendateien
-  logs/                 server.log, engine.log (+ engine-2.log … pro weiterem Modell), downloads.log, update.log, selfupdate.log, start.log
-  data/config.json      Einstellungen (HF-Token, RAM-Reserve, Favoriten)
+  logs/                 server.log, engine.log (+ engine-2.log … pro weiterem Modell), voice.log, downloads.log, update.log, selfupdate.log, start.log
+  data/config.json      Einstellungen (HF-Token, RAM-Reserve, Favoriten, Spracheingabe)
   data/pids.json        laufende Prozesse (zum Aufräumen nach Abstürzen)
   data/downloads.json   Download-Warteschlange (unterbrochene Downloads laufen weiter)
   data/stats.json       gemessene Tokens/s und Ladezeiten pro Modell und Gerät
@@ -337,6 +365,17 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   eigener Port ab 8781, eigenes Log). `/api/status` liefert alle als `engines`; der Chat schickt `model_id`
   mit, Stoppen gilt nur für die eigene Antwort (`job_id`). Antworten laufen pro Chat (mehrere gleichzeitig);
   `ov_server` stellt gleichzeitige Anfragen in eine Warteschlange, statt die laufende abzubrechen.
+* **Spracheingabe** (`app/voice.py`, `app/voice_server.py`): eigener Prozess (Port ab 8890) mit
+  `openvino_genai.WhisperPipeline` (Sprache, Aufgabe „transcribe“, eigene Wörter als `initial_prompt`).
+  Whisper-Modelle sind OpenVINO-Ordner mit `openvino_encoder_model.xml` + `openvino_decoder_model.xml`.
+  Sie werden in `models/openvino/` gespeichert, aber in *Meine Modelle* ausgeblendet.
+  Der Mikrofon-Knopf im Chat nimmt im Browser auf (16 kHz mono) und schickt die Rohdaten an
+  `/api/voice/transcribe`. Unter Windows hört der Dienst zusätzlich mit `pynput` auf das Tastenkürzel, nimmt mit
+  `sounddevice` auf und fügt per Zwischenablage + Strg+V ein. Danach wird die alte Zwischenablage wiederhergestellt.
+  „Glätten“ schickt den Text an das geladene Chat-Modell (Denken aus). Die Antwort wird nur übernommen,
+  wenn mind. 75 % ihrer Wörter im Diktat vorkommen. So wird verhindert, dass das Modell eine diktierte Frage
+  beantwortet, statt sie zu glätten.
+* **Filter** in *Meine Modelle* und *Modelle finden* werden beim Neuladen der Seite zurückgesetzt.
 * **Restzeit beim Laden**: llama-server meldet über `/models/sse` den Fortschritt beim Einlesen der Gewichte;
   daraus und aus der gespeicherten Ladezeit (gleitender Mittelwert in `data/stats.json`, `load_times`) wird
   die Restzeit berechnet. OpenVINO meldet keinen Fortschritt – dort zählt die letzte gemessene Ladezeit.

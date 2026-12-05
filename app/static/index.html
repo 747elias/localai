@@ -15,6 +15,7 @@
     <span id="statusText">Kein Modell geladen</span>
   </div>
   <div class="meters">
+    <a class="voice-ind hidden" id="voiceInd" href="#settings" title="Spracheingabe">&#127908;</a>
     <div class="meter" id="mGpu" title="Grafik-Auslastung (Intel Arc)"><span class="ram-label">GPU</span><div class="bar"><div class="fill"></div></div><span class="mv">–</span></div>
     <div class="meter hidden" id="mNpu" title="NPU-Auslastung (Intel AI Boost)"><span class="ram-label">NPU</span><div class="bar"><div class="fill"></div></div><span class="mv">–</span></div>
     <div class="ram" id="ramBox" title="Arbeitsspeicher (belegt / gesamt)">
@@ -216,6 +217,7 @@
             <label class="btn icon hidden" id="attachBtn" title="Bild anhängen (nur Modelle mit Bildverständnis)">
               &#128206;<input type="file" id="attachInput" accept="image/*" hidden>
             </label>
+            <button class="btn icon" id="micBtn" type="button" title="Spracheingabe: klicken, sprechen, nochmals klicken (lokale Spracherkennung)">&#127908;</button>
             <textarea id="input" rows="1" placeholder="Nachricht eingeben ... (Enter = senden, Shift+Enter = neue Zeile)"></textarea>
             <button class="btn primary" id="sendBtn" type="submit">Senden</button>
             <button class="btn danger hidden" id="stopGenBtn" type="button">&#9632; Antwort stoppen</button>
@@ -283,6 +285,34 @@
           <button class="btn" id="saveReserveBtn">Speichern</button></div>
       </div>
     </div>
+    <div class="panel" id="voicePanel">
+      <div class="section-head small">
+        <h3>&#127908; Spracheingabe (Diktieren mit lokaler KI)</h3>
+        <div class="row gap"><span id="voiceState" class="muted small-text"></span>
+          <button class="btn primary" id="voiceStartBtn">Starten</button>
+          <button class="btn hidden" id="voiceStopBtn">Stoppen</button></div>
+      </div>
+      <p class="muted small-text" id="voiceIntro"></p>
+      <div id="voiceModels"></div>
+      <div class="voice-grid">
+        <label>Spracherkennungs-Modell <select id="vModel"></select></label>
+        <label>Gerät <select id="vDevice"></select></label>
+        <label>Sprache <select id="vLang"></select></label>
+        <label class="win-only">Tastenkürzel <select id="vHotkey"></select></label>
+        <label class="win-only">Bedienung <select id="vMode">
+          <option value="hold">Gedrückt halten zum Sprechen</option>
+          <option value="toggle">Einmal drücken = Start, nochmals = Stopp</option></select></label>
+        <label class="grow">Eigene Wörter / Namen (werden besser erkannt)
+          <input id="vWords" placeholder="z. B. LocalAI, OpenVINO, Zürich, Müller AG"></label>
+      </div>
+      <div class="voice-checks">
+        <label class="row gap"><input type="checkbox" id="vAutostart"> Beim Start von LocalAI automatisch starten</label>
+        <label class="row gap"><input type="checkbox" id="vPolish"> Text mit dem geladenen Chat-Modell glätten (Füllwörter weg, Satzzeichen) – langsamer</label>
+        <label class="row gap win-only"><input type="checkbox" id="vSounds"> Töne bei Start/Ende der Aufnahme</label>
+        <label class="row gap win-only"><input type="checkbox" id="vRestore"> Zwischenablage nach dem Einfügen wiederherstellen</label>
+      </div>
+      <div id="voiceLast" class="small-text muted"></div>
+    </div>
     <div class="panel">
       <div class="section-head small">
         <h3>Live-Log</h3>
@@ -290,6 +320,7 @@
           <select id="logSource">
             <option value="server">Webserver</option>
             <option value="engine">Engine (Modell)</option>
+            <option value="voice">Spracheingabe</option>
             <option value="downloads">Downloads</option>
             <option value="update">Engine-Update</option>
             <option value="selfupdate">LocalAI-Update</option>

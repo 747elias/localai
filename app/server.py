@@ -20,8 +20,8 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import APP_VERSION, config, devices, engines, hf, models, monitor, proc, runner, selftest, selfupdate, stats
-from .paths import IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, ROOT, STATIC_DIR, ensure_dirs, find_uv
+from . import APP_VERSION, config, devices, engines, hf, models, monitor, proc, runner, selftest, selfupdate, stats, voice
+from .paths import IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, OV_DIR, ROOT, STATIC_DIR, ensure_dirs, find_uv
 
 log = logging.getLogger("localai.server")
 
@@ -42,6 +42,8 @@ async def lifespan(app: FastAPI):  # noqa: ANN201
     hf.downloads.restore()
     monitor.start()
     manager.start_watchdog()
+    if voice.settings()["voice_autostart"] and voice.scan():
+        threading.Thread(target=_voice_autostart, daemon=True, name="voice-autostart").start()
     if not (ROOT / ".git").exists():  # bei jedem Programmstart einmal nach Updates suchen (nur prüfen, nichts installieren)
         threading.Thread(target=_startup_update_check, daemon=True, name="update-check").start()
     log.info("LocalAI %s bereit.", APP_VERSION)
@@ -54,6 +56,14 @@ async def lifespan(app: FastAPI):  # noqa: ANN201
 BOOT_ID = f"{os.getpid()}-{int(time.time())}"  # ändert sich bei jedem Programmstart
 
 
+def _voice_autostart() -> None:
+    time.sleep(2.0)  # Geräteerkennung abwarten
+    try:
+        voice.manager.start()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Spracheingabe nicht gestartet: %s", exc)
+
+
 def _startup_update_check() -> None:
     res = selfupdate.check(force=True)
     if res.get("available"):
@@ -64,6 +74,10 @@ def _startup_update_check() -> None:
 
 
 def _stop_everything() -> None:
+    try:
+        voice.manager.stop()
+    except Exception:  # noqa: BLE001
+        log.exception("Spracheingabe stoppen")
     try:
         hf.downloads.stop_all()
     except Exception:  # noqa: BLE001
@@ -104,7 +118,11 @@ def health() -> dict[str, Any]:
 @app.get("/api/status")
 def status() -> dict[str, Any]:
     manager.check_alive()
-    return {"engines": manager.status_list(), "engine": manager.primary_status(), "ram": devices.ram(), "downloads_active": hf.downloads.active_count(),
+    vs = voice.manager.status()
+    svc = vs.get("svc") or {}
+    vstat = {"state": vs["state"], "recording": bool(svc.get("recording")), "transcribing": bool(svc.get("transcribing")),
+             "device": vs.get("device"), "model": vs.get("model"), "error": vs.get("error")}
+    return {"engines": manager.status_list(), "engine": manager.primary_status(), "voice": vstat, "ram": devices.ram(), "downloads_active": hf.downloads.active_count(),
             "update": {k: v for k, v in UPDATE.items() if k != "proc"}, "devices_detected": devices.snapshot()["detected"],
             "selfupdate": selfupdate.STATE, "util": monitor.snapshot(), "ram_reserve": config.ram_reserve()}
 
@@ -639,6 +657,134 @@ async def chat_stop(payload: dict[str, Any] = Body(default={})) -> dict[str, Any
     return {"ok": True}
 
 
+# --------------------------------------------------------------------------- Spracheingabe
+@app.get("/api/voice")
+def voice_info() -> dict[str, Any]:
+    have = {m["repo"] for m in voice.scan()}
+    dl = {j.get("repo"): j.get("state") for j in hf.downloads.list() if j.get("kind") == "openvino"} \
+        if hasattr(hf.downloads, "list") else {}
+    rec = [dict(r, downloaded=r["repo"] in have, download_state=dl.get(r["repo"])) for r in voice.RECOMMENDED]
+    return {"settings": voice.settings(), "status": voice.manager.status(), "models": voice.scan(),
+            "recommended": rec, "hotkeys": voice.HOTKEY_LABELS, "languages": voice.LANGUAGES,
+            "availability": devices.device_availability().get("openvino") or {},
+            "default_device": voice.default_device(), "os": "windows" if IS_WINDOWS else "linux"}
+
+
+@app.post("/api/voice/settings")
+def voice_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    upd: dict[str, Any] = {}
+    s = voice.DEFAULTS
+    for k in s:
+        if k not in payload:
+            continue
+        v = payload[k]
+        if isinstance(s[k], bool):
+            upd[k] = bool(v)
+        else:
+            upd[k] = str(v or "")[:800]
+    if "voice_hotkey" in upd and upd["voice_hotkey"] not in voice.HOTKEY_LABELS:
+        raise HTTPException(400, "Unbekanntes Tastenkürzel.")
+    if "voice_mode" in upd and upd["voice_mode"] not in ("hold", "toggle"):
+        raise HTTPException(400, "Unbekannter Modus.")
+    if "voice_language" in upd and upd["voice_language"] not in voice.LANGUAGES:
+        raise HTTPException(400, "Unbekannte Sprache.")
+    if upd.get("voice_model") and not voice.get_model(upd["voice_model"]):
+        raise HTTPException(404, "Sprachmodell nicht gefunden.")
+    config.save(upd)
+    restart = any(k != "voice_autostart" for k in upd)
+    if restart:
+        try:
+            voice.manager.restart_if_running()
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(400, str(exc)) from exc
+    return voice_info()
+
+
+@app.post("/api/voice/start")
+def voice_start() -> dict[str, Any]:
+    try:
+        voice.manager.start()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, str(exc)) from exc
+    return voice_info()
+
+
+@app.post("/api/voice/stop")
+def voice_stop() -> dict[str, Any]:
+    voice.manager.stop()
+    return voice_info()
+
+
+@app.post("/api/voice/transcribe")
+async def voice_transcribe(request: Request, language: str = "") -> dict[str, Any]:
+    """Audio aus dem Browser (Mikrofon-Knopf im Chat): float32, mono, 16 kHz."""
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(400, "Keine Audiodaten.")
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, voice.manager.transcribe, raw, language or None)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, str(exc)) from exc
+
+
+POLISH_PROMPT = ("Du bist ein Korrektor für diktierten Text. Der Text steht zwischen <diktat> und </diktat>. "
+                 "Entferne Füllwörter (äh, ähm, halt ...), Versprecher und Wiederholungen, setze Satzzeichen und "
+                 "Gross-/Kleinschreibung richtig. Ändere NICHT den Inhalt. Ist der Text eine Frage oder Bitte, "
+                 "beantworte sie NICHT - gib sie nur korrigiert wieder. Übersetze nicht. Gib NUR den korrigierten "
+                 "Text aus, ohne <diktat>.")
+
+
+def _polish_ok(orig: str, out: str) -> bool:
+    """Sicherung: Das Modell darf nur glätten, nicht antworten oder umschreiben."""
+    words = lambda t: re.findall(r"\w+", t.lower())  # noqa: E731
+    o, n = words(orig), words(out)
+    if not n or len(out) > len(orig) * 1.3 + 20:
+        return False
+    known = sum(1 for w in n if w in set(o))
+    return known / len(n) >= 0.75
+
+
+@app.post("/api/voice/polish")
+async def voice_polish(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Diktat mit dem (zuletzt benutzten) geladenen Chat-Modell glätten. Ohne Modell: Text unverändert."""
+    text = str(payload.get("text") or "")
+    eng = manager.get()
+    base = eng.base_url() if eng else None
+    if not text.strip() or not base:
+        return {"text": text, "polished": False}
+    body: dict[str, Any] = {"messages": [{"role": "system", "content": POLISH_PROMPT},
+                                         {"role": "user", "content": f"<diktat>{text}</diktat>"}],
+                            "temperature": 0.1, "max_tokens": max(64, len(text) // 2 + 64), "stream": False}
+    body.update(thinking_params("off", eng.state))
+    try:
+        async with httpx.AsyncClient(timeout=60, trust_env=False) as c:
+            r = await c.post(base + "/v1/chat/completions", json=body)
+        out = ((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        out = re.sub(r"(?s)^\s*<think>.*?</think>\s*", "", out)
+        out = re.sub(r"</?diktat>", "", out).strip().strip('"„“').strip()
+        if _polish_ok(text, out):
+            return {"text": out, "polished": True}
+        log.info("Glätten verworfen (Modell hat zu viel verändert): %r -> %r", text[:80], out[:80])
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        log.warning("Glätten: %s", exc)
+    return {"text": text, "polished": False}
+
+
+@app.post("/api/voice/models/delete")
+def voice_delete_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    m = voice.get_model(str(payload.get("id", "")))
+    if not m:
+        raise HTTPException(404, "Sprachmodell nicht gefunden.")
+    if voice.manager.state.get("model_id") == m["id"]:
+        voice.manager.stop()
+        time.sleep(0.5)
+    top = OV_DIR / Path(m["path"]).relative_to(OV_DIR).parts[0]
+    shutil.rmtree(top, ignore_errors=True)
+    if voice.settings()["voice_model"] == m["id"]:
+        config.save({"voice_model": ""})
+    return voice_info()
+
+
 # --------------------------------------------------------------------------- Einstellungen
 @app.get("/api/settings")
 def get_settings() -> dict[str, Any]:
@@ -675,7 +821,7 @@ def clear_cache() -> dict[str, Any]:
 # --------------------------------------------------------------------------- Logs
 LOG_SOURCES = {"server": LOGS_DIR / "server.log", "engine": runner.ENGINE_LOG,
                "downloads": hf.DL_LOG, "update": LOGS_DIR / "update.log", "start": LOGS_DIR / "start.log",
-               "selfupdate": selfupdate.UPDATE_LOG}
+               "selfupdate": selfupdate.UPDATE_LOG, "voice": voice.VOICE_LOG}
 
 
 @app.get("/api/logs")

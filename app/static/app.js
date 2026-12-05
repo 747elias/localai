@@ -84,7 +84,7 @@
     $$("#tabs a").forEach(a => a.classList.toggle("active", a.dataset.tab === tab));
     if (tab === "models") loadModels();
     if (tab === "hub") { if (!S.recommendedLoaded) loadRecommended(); if (!S.searchedOnce) doSearch(); }
-    if (tab === "settings") { loadSystem(); loadSettings(); loadLogs(); if (S.selfupdate) renderVersion(S.selfupdate); else checkUpdate(false); }
+    if (tab === "settings") { loadSystem(); loadSettings(); loadLogs(); loadVoice(); if (S.selfupdate) renderVersion(S.selfupdate); else checkUpdate(false); }
     if (tab === "chat") { updateThinkHint(); renderChatList(); renderMessages(); setTimeout(() => $("#input").focus(), 50); }
     S.tab = tab;
   }
@@ -121,6 +121,7 @@
         }
       }
       else updateChatAvailability();  // erste Statusabfrage nach dem Öffnen der Seite
+      renderVoiceStatus(st.voice);
       if (prev && prev.update.running && !st.update.running && S.tab === "settings") loadSystem();
       if (st.selfupdate && st.selfupdate.running && !S.updating) showUpdateOverlay();
       if (S.tab === "settings") renderUpdate(st.update);
@@ -227,15 +228,17 @@
 
   // ---- Werkzeugleiste: Suche, Sortierung, Filter (wird im Browser gespeichert)
   const MF_DEFAULT = { q: "", sort: "name", format: "", device: "", pmin: "", pmax: "", tps: "", prop: "" };
-  const MF = Object.assign({}, MF_DEFAULT, LS.get("modelFilters", {}));
+  // Filter gelten nur bis zum Neuladen der Seite (dann wieder alles auf Standard)
+  ["modelFilters", "hubFilters", "hubSort", "hubFilterOpen"].forEach(k => { try { localStorage.removeItem("localai." + k); } catch { /* */ } });
+  const MF = Object.assign({}, MF_DEFAULT);
   const MF_EL = { q: "#mSearch", sort: "#mSort", format: "#mFormat", device: "#mDevice", pmin: "#mPmin", pmax: "#mPmax", tps: "#mTps", prop: "#mProp" };
   function syncModelToolbar() { for (const k in MF_EL) $(MF_EL[k]).value = MF[k]; }
   syncModelToolbar();
   for (const k in MF_EL) {
     const el = $(MF_EL[k]);
-    el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () => { MF[k] = el.value; LS.set("modelFilters", MF); if (S.lastModels) renderModels(S.lastModels, true); });
+    el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () => { MF[k] = el.value; if (S.lastModels) renderModels(S.lastModels, true); });
   }
-  $("#mReset").addEventListener("click", () => { Object.assign(MF, MF_DEFAULT); LS.set("modelFilters", MF); syncModelToolbar(); if (S.lastModels) renderModels(S.lastModels, true); });
+  $("#mReset").addEventListener("click", () => { Object.assign(MF, MF_DEFAULT); syncModelToolbar(); if (S.lastModels) renderModels(S.lastModels, true); });
 
   // Ø Tokens/s eines Modells: für ein bestimmtes Gerät (auch mit SSD-Modus) oder das schnellste
   function modelTps(m, device) {
@@ -642,12 +645,12 @@
   }
   // ---- Suche mit Filtern (werden im Browser gespeichert, je Format GGUF/OpenVINO gleich)
   const HF_DEFAULT = { type: "chat", pmin: "", pmax: "", arch: "", fit: "", trusted: "", author: "", license: "", min_ctx: "0", days: "0", min_dl: "0", ungated: false, npu: false };
-  const HF_F = Object.assign({}, HF_DEFAULT, LS.get("hubFilters", {}));
+  const HF_F = Object.assign({}, HF_DEFAULT);
   const HF_EL = { pmin: "#fPmin", pmax: "#fPmax", arch: "#fArch", fit: "#fFit", trusted: "#fTrusted", author: "#fAuthor", license: "#fLicense", min_ctx: "#fCtx", days: "#fDays", min_dl: "#fDl", ungated: "#fUngated", npu: "#fNpu" };
   const TYPES = [["chat", "Chat (Text + Bild → Text)"], ["text", "Text → Text"], ["vision", "Bild + Text → Text"], ["t2i", "Text → Bild"], ["i2i", "Bild → Bild"], ["video", "Video"], ["asr", "Sprache → Text"], ["tts", "Text → Sprache"], ["embed", "Einbettungen / Suche"], ["all", "Alle Typen"]];
   const P_CHIPS = [["", "4", "bis 4B"], ["4", "9", "4–9B"], ["9", "16", "9–16B"], ["16", "40", "16–40B"], ["40", "", "über 40B"]];
   const AUTHORS = { gguf: ["unsloth", "bartowski", "ggml-org", "lmstudio-community", "mradermacher", "Qwen", "google", "microsoft", "mistralai"], openvino: ["OpenVINO", "Intel", "llmware", "FluidInference"] };
-  S.sort = $("#sortSelect").value = LS.get("hubSort", "downloads");
+  S.sort = $("#sortSelect").value = "downloads";
   let searchTimer = null, searchSeq = 0;
   const searchSoon = (ms) => { clearTimeout(searchTimer); searchTimer = setTimeout(doSearch, ms == null ? 350 : ms); };
 
@@ -678,7 +681,7 @@
       return v !== HF_DEFAULT[k] && v !== "" && v !== false;
     });
   }
-  function saveHub() { LS.set("hubFilters", HF_F); }
+  function saveHub() { /* Filter werden absichtlich nicht gespeichert (Neuladen = zurücksetzen) */ }
   for (const k in HF_EL) {
     const el = $(HF_EL[k]);
     el.addEventListener(el.type === "checkbox" || el.tagName === "SELECT" ? "change" : "input", () => {
@@ -686,10 +689,9 @@
       searchSoon(el.tagName === "INPUT" && el.type !== "checkbox" ? 700 : 0);
     });
   }
-  $("#filterToggle").addEventListener("click", () => { const p = $("#filterPanel"); p.classList.toggle("hidden"); LS.set("hubFilterOpen", !p.classList.contains("hidden")); });
-  if (LS.get("hubFilterOpen", false)) $("#filterPanel").classList.remove("hidden");
+  $("#filterToggle").addEventListener("click", () => { const p = $("#filterPanel"); p.classList.toggle("hidden"); });
   $("#fReset").addEventListener("click", () => { Object.assign(HF_F, HF_DEFAULT); saveHub(); syncHubFilters(); searchSoon(0); });
-  $("#sortSelect").addEventListener("change", () => { S.sort = $("#sortSelect").value; LS.set("hubSort", S.sort); searchSoon(0); });
+  $("#sortSelect").addEventListener("change", () => { S.sort = $("#sortSelect").value; searchSoon(0); });
   syncHubFilters();
 
   function searchUrl(cursor) {
@@ -709,7 +711,8 @@
       <div class="name">${esc(r.id)}</div>
       ${p ? `<span class="tag strong" title="Parameter (B = Milliarden)${p.approx ? " – geschätzt" : ""}">${fmtParams(p)}</span>` : ""}
       ${r.moe ? '<span class="tag" title="Mixture of Experts: pro Wort rechnet nur ein Teil des Modells – schnell und gut für den SSD-Modus">MoE</span>' : ""}
-      <span class="tag ${r.chat_ok ? "" : "bad"}" title="${r.chat_ok ? "Im Chat nutzbar" : "Kein Chatmodell – kann mit LocalAI nicht im Chat genutzt werden"}">${esc(r.type_label)}${r.chat_ok ? "" : " · nicht im Chat nutzbar"}</span>
+      ${r.speech_ok ? `<span class="tag good" title="Spracherkennung – wird in Einstellungen & System → Spracheingabe verwendet (nicht unter Meine Modelle)">🎙 Spracheingabe</span>`
+        : `<span class="tag ${r.chat_ok ? "" : "bad"}" title="${r.chat_ok ? "Im Chat nutzbar" : "Kein Chatmodell – kann mit LocalAI nicht im Chat genutzt werden"}">${esc(r.type_label)}${r.chat_ok ? "" : " · nicht im Chat nutzbar"}</span>`}
       ${r.ctx ? `<span class="tag" title="Maximale Kontextlänge">${r.ctx >= 1000000 ? Math.round(r.ctx / 1048576) + "M" : Math.round(r.ctx / 1024) + "k"} Kontext</span>` : ""}
       ${r.license ? `<span class="tag" title="Lizenz">${esc(r.license)}</span>` : ""}
       ${r.trusted ? '<span class="tag good" title="Bekannter Anbieter">bekannt</span>' : ""}
@@ -740,7 +743,7 @@
       $("#searchResults").innerHTML = S.searchResults.map(resultHtml).join("");
       $$(".result", $("#searchResults")).forEach(el => el.addEventListener("click", () => {
         const r = S.searchResults[+el.dataset.i];
-        if (!r.chat_ok && !confirmBox(`„${r.id}“ ist kein Chatmodell (${r.type_label}) und kann in LocalAI nicht im Chat genutzt werden.\n\nTrotzdem die Dateien ansehen?`)) return;
+        if (!r.chat_ok && !r.speech_ok && !confirmBox(`„${r.id}“ ist kein Chatmodell (${r.type_label}) und kann in LocalAI nicht im Chat genutzt werden.\n\nTrotzdem die Dateien ansehen?`)) return;
         openRepo(r.id, kind);
       }));
       $("#moreBtn").classList.toggle("hidden", !d.next);
@@ -803,6 +806,7 @@
         <td><span class="tag ${e.npu === "good" ? "good" : e.npu === "bad" ? "bad" : "warn"}">${esc(e.npu_text)}</span></td>
         <td><button class="btn small primary" data-e="0" ${e.supported ? "" : "disabled"}>Herunterladen</button></td></tr></tbody></table>
         ${e.supported ? "" : `<div class="note warn">${esc(e.unsupported_reason)}</div>`}
+        ${e.speech ? `<div class="note good-note">🎙 Spracherkennungs-Modell: nach dem Download unter <b>Einstellungen &amp; System → Spracheingabe</b> auswählen (erscheint nicht unter „Meine Modelle“).</div>` : ""}
         <p class="muted small-text">Für die NPU sind Modelle mit symmetrischer INT4-Quantisierung (meist „int4-cw“ im Namen) nötig. Andere OpenVINO-Modelle laufen auf CPU und GPU.</p>`;
     }
     $("#modalBody").innerHTML = html;
@@ -1223,6 +1227,152 @@
       });
     }
   }
+
+
+  // ------------------------------------------------------------------ Spracheingabe (Whisper, lokal)
+  const VSTATE = { off: "aus", loading: "lädt …", ready: "bereit", error: "Fehler" };
+  function renderVoiceStatus(v) {
+    v = v || { state: "off" };
+    S.voiceStatus = v;
+    const ind = $("#voiceInd");
+    ind.classList.toggle("hidden", v.state === "off");
+    ind.classList.toggle("rec", !!(v.recording || v.transcribing));
+    ind.classList.toggle("loading", v.state === "loading");
+    ind.title = v.state === "error" ? "Spracheingabe: " + (v.error || "Fehler")
+      : `Spracheingabe ${VSTATE[v.state] || v.state}${v.model ? ` · ${v.model} auf ${v.device}` : ""}${v.recording ? " · nimmt auf …" : v.transcribing ? " · erkennt …" : ""}`;
+    if (S.tab === "settings" && $("#voiceState")) {
+      $("#voiceState").innerHTML = v.state === "error" ? `<span style="color:var(--red)">${esc(v.error || "Fehler")}</span>`
+        : `${v.state === "loading" ? '<span class="spinner"></span> ' : v.state === "ready" ? "● " : ""}${esc(VSTATE[v.state] || v.state)}${v.model ? ` · ${esc(v.model)} auf ${esc(v.device)}` : ""}${v.recording ? " · 🔴 nimmt auf" : v.transcribing ? " · erkennt …" : ""}`;
+      $("#voiceStartBtn").textContent = v.state === "off" || v.state === "error" ? "Starten" : "Neu starten";
+      $("#voiceStopBtn").classList.toggle("hidden", v.state === "off");
+      if (S.voiceInfo && v.state === "ready" && S.voiceInfoState !== "ready") loadVoice();
+      S.voiceInfoState = v.state;
+    }
+  }
+
+  async function loadVoice() {
+    try { renderVoice(await api("/api/voice")); } catch (e) { toast(e.message, "error"); }
+  }
+  function renderVoice(d) {
+    S.voiceInfo = d;
+    const s = d.settings, win = d.os === "windows";
+    $$("#voicePanel .win-only").forEach(el => el.classList.toggle("hidden", !win));
+    $("#voiceIntro").innerHTML = win
+      ? `Wie „Wispr Flow“, aber alles lokal: In <b>jedem Programm</b> (Word, Browser, Mail …) das Tastenkürzel <b>${esc(d.hotkeys[s.voice_hotkey] || s.voice_hotkey)}</b> ${s.voice_mode === "hold" ? "gedrückt halten, sprechen, loslassen" : "drücken, sprechen, nochmals drücken"} – der Text wird dort eingefügt, wo der Cursor steht. Im Chat gibt es zusätzlich den 🎤-Knopf. Nichts verlässt deinen Rechner.`
+      : `Im Chat auf 🎤 klicken, sprechen, nochmals klicken – der Text erscheint im Eingabefeld. (Ein Tastenkürzel für alle Programme gibt es nur unter Windows.) Alles läuft lokal.`;
+    // empfohlene Modelle + installierte
+    const rec = d.recommended.map(r => `<div class="vr"><b>${esc(r.label)}</b><span class="muted">ca. ${r.size_mb >= 1000 ? (r.size_mb / 1000).toFixed(1).replace(".", ",") + " GB" : r.size_mb + " MB"} · ${esc(r.note)}</span><div style="margin-top:6px">${r.downloaded ? '<span class="tag good">✓ heruntergeladen</span>'
+      : r.download_state && ["queued", "running", "paused"].includes(r.download_state) ? `<span class="tag warn">Download ${r.download_state === "paused" ? "pausiert" : "läuft"} – siehe Modelle finden</span>`
+        : `<button class="btn small primary" data-vdl="${esc(r.repo)}" data-size="${r.size_mb}">Herunterladen</button>`}</div></div>`).join("");
+    const inst = d.models.map(m => `<div class="vm"><span>🎙 <b>${esc(m.name)}</b></span><span class="muted">${fmtBytes(m.size)}${m.english_only ? " · nur Englisch" : ""}</span>
+      <button class="btn small danger" data-vdel="${esc(m.id)}">Löschen</button></div>`).join("");
+    $("#voiceModels").innerHTML = `<div class="small-text"><b>Spracherkennungs-Modelle</b> (Whisper, von Intel für OpenVINO umgewandelt). Sie erscheinen nicht unter „Meine Modelle“, nur hier.
+      Weitere findest du unter <a href="#hub" id="vHubLink">Modelle finden → OpenVINO → Typ „Sprache → Text“</a>.</div>
+      <div class="voice-rec">${rec}</div>${inst ? `<div class="voice-models">${inst}</div>` : '<div class="note warn small-text">Noch kein Modell heruntergeladen – oben eines wählen.</div>'}`;
+    $$("[data-vdl]", $("#voiceModels")).forEach(b => b.addEventListener("click", async () => {
+      try {
+        await api("/api/downloads", { body: { repo: b.dataset.vdl, kind: "openvino", label: b.dataset.vdl.split("/")[1], total: +b.dataset.size * 1e6 } });
+        toast("Download gestartet – Fortschritt unter „Modelle finden“.", "ok"); pollStatus(); setTimeout(loadVoice, 800);
+      } catch (e) { toast(e.message, "error"); }
+    }));
+    $$("[data-vdel]", $("#voiceModels")).forEach(b => b.addEventListener("click", async () => {
+      if (!confirmBox("Dieses Spracherkennungs-Modell von der Festplatte löschen?")) return;
+      try { renderVoice(await api("/api/voice/models/delete", { body: { id: b.dataset.vdel } })); } catch (e) { toast(e.message, "error"); }
+    }));
+    $("#vHubLink").addEventListener("click", () => { setTimeout(() => { const t = $$("#typeChips .chip").find(c => c.dataset.type === "asr"); const k = $$(".subtab[data-kind]").find(x => x.dataset.kind === "openvino"); if (k) k.click(); if (t) t.click(); }, 300); });
+    // Auswahlfelder
+    const opt = (o, cur) => Object.entries(o).map(([k, l]) => `<option value="${esc(k)}" ${k === cur ? "selected" : ""}>${esc(l)}</option>`).join("");
+    $("#vModel").innerHTML = d.models.length ? d.models.map(m => `<option value="${esc(m.id)}" ${m.id === s.voice_model ? "selected" : ""}>${esc(m.name)}</option>`).join("") : '<option value="">– noch keines –</option>';
+    const devs = {}; ["GPU", "NPU", "CPU"].forEach(x => { const a = d.availability[x]; devs[x] = x + (a && a.available ? "" : " (nicht verfügbar)") + (x === d.default_device ? " – empfohlen" : ""); });
+    $("#vDevice").innerHTML = opt(devs, s.voice_device || d.default_device);
+    $("#vLang").innerHTML = opt(d.languages, s.voice_language);
+    $("#vHotkey").innerHTML = opt(d.hotkeys, s.voice_hotkey);
+    $("#vMode").value = s.voice_mode;
+    if (document.activeElement !== $("#vWords")) $("#vWords").value = s.voice_words || "";
+    $("#vAutostart").checked = !!s.voice_autostart; $("#vPolish").checked = !!s.voice_polish;
+    $("#vSounds").checked = !!s.voice_sounds; $("#vRestore").checked = !!s.voice_restore_clipboard;
+    const sv = d.status.svc || {};
+    $("#voiceLast").innerHTML = [sv.hotkey_note ? `⚠ ${esc(sv.hotkey_note)}` : "", sv.error_mic ? `⚠ ${esc(sv.error_mic)}` : "",
+      sv.last_text ? `Zuletzt erkannt (${String(sv.last_seconds).replace(".", ",")} s): „${esc(sv.last_text.slice(0, 200))}“` : ""].filter(Boolean).join("<br>");
+    renderVoiceStatus(Object.assign({}, S.voiceStatus, { state: d.status.state, model: d.status.model, device: d.status.device, error: d.status.error }));
+  }
+  async function saveVoice(upd) {
+    try { renderVoice(await api("/api/voice/settings", { body: upd })); toast("Gespeichert.", "ok"); } catch (e) { toast(e.message, "error"); loadVoice(); }
+  }
+  [["#vModel", "voice_model"], ["#vDevice", "voice_device"], ["#vLang", "voice_language"], ["#vHotkey", "voice_hotkey"], ["#vMode", "voice_mode"]]
+    .forEach(([sel, key]) => $(sel).addEventListener("change", () => saveVoice({ [key]: $(sel).value })));
+  [["#vAutostart", "voice_autostart"], ["#vPolish", "voice_polish"], ["#vSounds", "voice_sounds"], ["#vRestore", "voice_restore_clipboard"]]
+    .forEach(([sel, key]) => $(sel).addEventListener("change", () => saveVoice({ [key]: $(sel).checked })));
+  $("#vWords").addEventListener("change", () => saveVoice({ voice_words: $("#vWords").value.trim() }));
+  $("#voiceStartBtn").addEventListener("click", async () => {
+    try { renderVoice(await api("/api/voice/start", { body: {} })); toast("Spracheingabe startet …"); } catch (e) { toast(e.message, "error"); }
+  });
+  $("#voiceStopBtn").addEventListener("click", async () => {
+    try { renderVoice(await api("/api/voice/stop", { body: {} })); } catch (e) { toast(e.message, "error"); }
+  });
+
+  // ---- Mikrofon-Knopf im Chat: im Browser aufnehmen, lokal erkennen lassen, ins Eingabefeld schreiben
+  const MIC = { rec: false, busy: false };
+  function micUi() {
+    const b = $("#micBtn");
+    b.classList.toggle("rec", MIC.rec); b.classList.toggle("busy", MIC.busy);
+    b.title = MIC.rec ? "Aufnahme läuft – klicken zum Beenden" : MIC.busy ? "Wird erkannt …" : "Spracheingabe: klicken, sprechen, nochmals klicken (lokale Spracherkennung)";
+    b.innerHTML = MIC.busy ? '<span class="spinner"></span>' : MIC.rec ? "&#9632;" : "&#127908;";
+  }
+  async function micStart() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast("Dieser Browser erlaubt hier keinen Mikrofon-Zugriff.", "error"); return; }
+    try {
+      MIC.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    } catch (e) { toast("Kein Zugriff aufs Mikrofon: " + e.message + " (Browser-Berechtigung prüfen)", "error"); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    MIC.ctx = new AC();
+    MIC.chunks = []; MIC.rate = MIC.ctx.sampleRate;
+    MIC.src = MIC.ctx.createMediaStreamSource(MIC.stream);
+    MIC.node = MIC.ctx.createScriptProcessor(4096, 1, 1);
+    MIC.node.onaudioprocess = (e) => { if (MIC.rec) MIC.chunks.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
+    MIC.src.connect(MIC.node); MIC.node.connect(MIC.ctx.destination);
+    MIC.rec = true; micUi();
+    const v = S.voiceStatus || {};
+    if (v.state !== "ready") toast(v.state === "loading" ? "Spracherkennung lädt noch – sprich ruhig schon." : "Spracherkennung wird gestartet – sprich ruhig schon.");
+  }
+  function resample16k(chunks, rate) {
+    const n = chunks.reduce((a, c) => a + c.length, 0), all = new Float32Array(n);
+    let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
+    if (rate === 16000) return all;
+    const ratio = rate / 16000, out = new Float32Array(Math.floor(n / ratio));
+    for (let i = 0; i < out.length; i++) {  // Mittelwert über das Fenster (einfacher Tiefpass) statt nur Punkte
+      const a = Math.floor(i * ratio), b = Math.min(n, Math.floor((i + 1) * ratio));
+      let sum = 0; for (let j = a; j < b; j++) sum += all[j];
+      out[i] = b > a ? sum / (b - a) : all[a] || 0;
+    }
+    return out;
+  }
+  async function micStop() {
+    MIC.rec = false;
+    try { MIC.node.disconnect(); MIC.src.disconnect(); } catch { /* */ }
+    MIC.stream.getTracks().forEach(t => t.stop());
+    const pcm = resample16k(MIC.chunks, MIC.rate);
+    try { MIC.ctx.close(); } catch { /* */ }
+    if (pcm.length < 16000 * 0.4) { micUi(); toast("Zu kurz – nochmals versuchen."); return; }
+    MIC.busy = true; micUi();
+    try {
+      const r = await fetch("/api/voice/transcribe", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: pcm.buffer });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "Fehler " + r.status);
+      const t = (d.text || "").trim();
+      if (!t) toast("Nichts verstanden – bitte deutlicher oder näher am Mikrofon sprechen.");
+      else {
+        const el = $("#input"), a = el.selectionStart ?? el.value.length, b = el.selectionEnd ?? el.value.length;
+        const before = el.value.slice(0, a), sep = before && !/\s$/.test(before) ? " " : "";
+        el.value = before + sep + t + el.value.slice(b);
+        el.focus(); el.selectionStart = el.selectionEnd = (before + sep + t).length;
+        el.dispatchEvent(new Event("input"));
+      }
+    } catch (e) {
+      toast(e.message + (/kein Spracherkennungs-Modell/i.test(e.message) ? " – Einstellungen & System → Spracheingabe." : ""), "error");
+    } finally { MIC.busy = false; micUi(); }
+  }
+  $("#micBtn").addEventListener("click", () => { if (MIC.busy) return; if (MIC.rec) micStop(); else micStart(); });
 
   // ------------------------------------------------------------------ Einstellungen & System
   async function loadSystem() {

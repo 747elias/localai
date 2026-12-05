@@ -431,6 +431,8 @@ def unsupported_ov_folders() -> list[str]:
         if (top / DOWNLOAD_MARKER).exists():
             continue
         if not any(top.rglob("openvino_model.xml")) and any(top.rglob("*.xml")):
+            if any(top.rglob("openvino_encoder_model.xml")):
+                continue  # Spracheingabe-Modell (Whisper) -> Einstellungen, nicht "Meine Modelle"
             out.append(top.name)
     return out
 

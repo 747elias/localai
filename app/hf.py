@@ -207,6 +207,7 @@ def _enrich(m: dict[str, Any], kind: str, avail: int) -> dict[str, Any]:
         pinfo["moe"] = moe
     cfg_arch = ((m.get("config") or {}).get("architectures") or [""])[0] or ""
     chat_ok = _is_chat(kind, pipe, arch, repo, cfg_arch)
+    speech_ok = kind == "openvino" and ("whisper" in repo.lower() or cfg_arch == "WhisperForConditionalGeneration")
     out: dict[str, Any] = {
         "id": repo, "author": repo.split("/")[0],
         "downloads": m.get("downloads", 0), "likes": m.get("likes", 0),
@@ -214,7 +215,7 @@ def _enrich(m: dict[str, Any], kind: str, avail: int) -> dict[str, Any]:
         "gated": bool(m.get("gated")), "pipeline": pipe,
         "type_label": PIPE_LABEL.get(pipe, pipe) if pipe else ("Text → Text" if chat_ok else (
             "Bild + Text → Text" if _VLM_NAME.search(repo.lower()) else "unbekannt")),
-        "chat_ok": chat_ok, "params": pinfo, "moe": moe, "arch": arch,
+        "chat_ok": chat_ok, "speech_ok": speech_ok, "params": pinfo, "moe": moe, "arch": arch,
         "ctx": g.get("context_length"), "license": _license(tags),
         "trusted": repo.split("/")[0] in TRUSTED,
         "npu_hint": kind == "openvino" and ("int4-cw" in repo.lower() or "int4_cw" in repo.lower()),
@@ -436,12 +437,14 @@ def repo_files(repo: str, kind: str) -> dict[str, Any]:
         names = [f["path"] for f in files]
         has_xml = any(n.endswith("openvino_model.xml") for n in names)
         is_vlm = any("openvino_language_model.xml" in n or "vision_embeddings" in n for n in names)
+        is_speech = any(n.endswith("openvino_encoder_model.xml") for n in names) and \
+            any(n.endswith("openvino_decoder_model.xml") for n in names)
         rating = models.npu_rating("", None, repo)
         res["entries"] = [{"id": "__all__", "name": repo.split("/")[-1], "files": [], "size": total,
                            "quant": _ov_quant_from_name(repo), "parts": len(files), "complete": True,
                            "npu": rating, "npu_text": models.NPU_TEXT[rating],
-                           "supported": has_xml and not is_vlm,
-                           "unsupported_reason": "" if has_xml and not is_vlm else (
+                           "supported": (has_xml and not is_vlm) or is_speech, "speech": is_speech,
+                           "unsupported_reason": "" if (has_xml and not is_vlm) or is_speech else (
                                "Bild-/Multimodal-Modell (VLM) - wird vom Chat nicht unterstützt" if is_vlm
                                else "Keine openvino_model.xml gefunden - kein OpenVINO-Textmodell")}]
         res["mmproj"] = []

@@ -209,6 +209,19 @@ table.files tr.suggested td { background: #232046; }
 .cursor::after { content: "▌"; animation: pulse 1s infinite; color: var(--accent2); }
 .composer { border-top: 1px solid var(--border); padding: 10px 12px; }
 .composer-row { display: flex; gap: 8px; align-items: flex-end; }
+#micBtn.rec { background: var(--red); border-color: var(--red); color: #fff; animation: pulse 1s infinite; }
+#micBtn.busy { opacity: .6; }
+.voice-ind { font-size: 15px; text-decoration: none; opacity: .75; }
+.voice-ind.rec { animation: pulse 1s infinite; opacity: 1; filter: drop-shadow(0 0 4px var(--red)); }
+.voice-ind.loading { opacity: .4; }
+.voice-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 14px; margin: 10px 0; }
+.voice-grid .grow { grid-column: span 2; }
+.voice-checks { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.voice-rec { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.voice-rec .vr { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; flex: 1 1 240px; font-size: 13px; }
+.voice-rec .vr b { display: block; }
+.voice-models { margin: 6px 0; }
+.voice-models .vm { display: flex; gap: 10px; align-items: center; font-size: 13px; padding: 3px 0; }
 .composer textarea { flex: 1; resize: none; max-height: 220px; min-height: 40px; }
 .attach-preview { margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
 .attach-preview img { max-height: 70px; border-radius: 6px; }
