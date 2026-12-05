@@ -1,0 +1,14 @@
+# Laufzeitdaten (bleiben beim Update erhalten, gehören nicht ins Repository)
+.venv/
+tools/
+models/
+engines/
+cache/
+logs/
+data/
+_update/
+_tmp/
+dist/
+__pycache__/
+*.pyc
+*.new

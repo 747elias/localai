@@ -1,0 +1,667 @@
+"""FastAPI-Webserver: API + statische Weboberfläche."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import APP_VERSION, config, devices, engines, hf, models, proc, runner, selftest
+from .paths import IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, ROOT, STATIC_DIR, ensure_dirs, find_uv
+
+log = logging.getLogger("localai.server")
+
+SERVER_HOLDER: dict[str, Any] = {"server": None}
+manager = runner.manager
+STATE: dict[str, Any] = {"shutting_down": False}
+
+
+# --------------------------------------------------------------------------- Lebenszyklus
+@asynccontextmanager
+async def lifespan(app: FastAPI):  # noqa: ANN201
+    ensure_dirs()
+    n = proc.cleanup_orphans(include_server=False)
+    if n:
+        log.info("%s verwaiste Prozesse beendet.", n)
+    proc.register_server()
+    devices.detect_async()
+    hf.downloads.restore()
+    log.info("LocalAI %s bereit.", APP_VERSION)
+    yield
+    log.info("Webserver wird beendet - räume auf ...")
+    _stop_everything()
+    proc.clear_server_entry()
+
+
+def _stop_everything() -> None:
+    try:
+        hf.downloads.stop_all()
+    except Exception:  # noqa: BLE001
+        log.exception("Downloads stoppen")
+    try:
+        manager.shutdown()
+    except Exception:  # noqa: BLE001
+        log.exception("Engine stoppen")
+    upd = UPDATE.get("proc")
+    if upd is not None and upd.poll() is None:
+        proc.kill_tree(upd.pid)
+    proc.cleanup_orphans(include_server=False)
+
+
+app = FastAPI(title="LocalAI", lifespan=lifespan, docs_url="/api/docs", redoc_url=None)
+
+
+@app.middleware("http")
+async def no_cache(request: Request, call_next):  # noqa: ANN001, ANN201
+    resp = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.exception_handler(hf.HFError)
+async def hf_error(_: Request, exc: hf.HFError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=exc.status)
+
+
+# --------------------------------------------------------------------------- Status
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {"app": "localai", "version": APP_VERSION, "pid": os.getpid(),
+            "os": "windows" if IS_WINDOWS else "linux", "start_script": START_SCRIPT}
+
+
+@app.get("/api/status")
+def status() -> dict[str, Any]:
+    manager.check_alive()
+    return {"engine": manager.status(), "ram": devices.ram(), "downloads_active": hf.downloads.active_count(),
+            "update": {k: v for k, v in UPDATE.items() if k != "proc"}, "devices_detected": devices.snapshot()["detected"]}
+
+
+@app.get("/api/system")
+def system() -> dict[str, Any]:
+    return {"system": devices.system_info(), "devices": devices.snapshot(),
+            "availability": devices.device_availability(),
+            "engines": {k: engines.engine_info(k) for k in engines.ENGINE_KINDS}}
+
+
+@app.post("/api/devices/redetect")
+def redetect() -> dict[str, Any]:
+    devices.detect_async(force=True)
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- Modelle
+@app.get("/api/models")
+def list_models() -> dict[str, Any]:
+    st = manager.status()
+    ram = devices.ram()
+    avail = ram["available"] + (st.get("rss") or 0)
+    items = models.scan()
+    for m in items:
+        ctx = 4096 if m["format"] == "openvino" else 8192
+        need = models.ram_need(m["size"] + (m.get("mmproj_size") or 0), ctx, m["format"])
+        m["ram_need"] = need
+        m["ram_light"] = models.ram_light(need, avail)
+        if m["format"] == "gguf":
+            moe = models.moe_fraction(m.get("experts"), m.get("experts_used"), m["name"])
+            m["moe"] = moe is not None
+            m["ssd"] = {c: models.ssd_estimate(m["size"], c, avail, moe) for c in (2048, 4096, 8192, 16384, 32768)}
+        m["loaded"] = st["model_id"] == m["id"] and st["state"] in ("loading", "ready")
+    return {"models": items, "availability": devices.device_availability(), "ram": ram,
+            "ram_available_for_model": avail, "unsupported": models.unsupported_ov_folders()}
+
+
+@app.post("/api/models/load")
+def load_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    m = models.get(str(payload.get("id", "")))
+    if not m:
+        raise HTTPException(404, "Modell nicht gefunden.")
+    if not m.get("complete", True):
+        raise HTTPException(400, "Das Modell ist unvollständig (es fehlen Teildateien). Bitte erneut herunterladen.")
+    device = str(payload.get("device", "CPU")).upper()
+    allowed = ["CPU", "GPU"] if m["format"] == "gguf" else ["CPU", "GPU", "NPU"]
+    if device not in allowed:
+        raise HTTPException(400, f"Gerät {device} ist für dieses Format nicht möglich.")
+    avail = devices.device_availability()[m["format"]][device]
+    if not avail["available"] and devices.snapshot()["detected"]:
+        raise HTTPException(400, avail["reason"] or f"{device} ist nicht verfügbar.")
+    ctx = int(payload.get("ctx") or (4096 if device == "NPU" else 8192))
+    ctx = max(512, min(ctx, 262144))
+    ngl = payload.get("ngl")
+    ngl = None if ngl in (None, "", "all") else int(ngl)
+    ssd = _ssd_options(payload.get("ssd"), m)
+    manager.load(m, device, ctx, ngl, bool(payload.get("mmproj", True)), ssd)
+    return {"ok": True, "engine": manager.status()}
+
+
+def _ssd_options(raw: Any, m: dict[str, Any]) -> dict[str, Any] | None:
+    """Optionen für den SSD-Modus (grosse Modelle, die nicht in den RAM passen)."""
+    if not isinstance(raw, dict) or not raw.get("enabled"):
+        return None
+    if m["format"] != "gguf":
+        raise HTTPException(400, "Der SSD-Modus funktioniert nur mit GGUF-Modellen (llama.cpp). "
+                                 "OpenVINO-Modelle müssen komplett in den Arbeitsspeicher passen.")
+    try:
+        threads = max(0, min(int(raw.get("threads") or 0), 256))
+    except (TypeError, ValueError):
+        threads = 0
+    return {"enabled": True,
+            "kv_quant": bool(raw.get("kv_quant", True)),
+            "small_batch": bool(raw.get("small_batch", True)),
+            "warmup": bool(raw.get("warmup", False)),
+            "cpu_moe": bool(raw.get("cpu_moe", True)),
+            "threads": threads}
+
+
+@app.post("/api/models/unload")
+def unload_model() -> dict[str, Any]:
+    manager.unload()
+    return {"ok": True}
+
+
+@app.post("/api/models/delete")
+def delete_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    m = models.get(str(payload.get("id", "")))
+    if not m:
+        raise HTTPException(404, "Modell nicht gefunden.")
+    if manager.state.get("model_id") == m["id"]:
+        manager.unload()
+        time.sleep(0.5)
+    try:
+        models.delete(m)
+    except OSError as exc:
+        raise HTTPException(500, f"Löschen fehlgeschlagen: {exc}") from exc
+    log.info("Modell gelöscht: %s", m["id"])
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- Hugging Face
+@app.get("/api/hf/search")
+def hf_search(q: str = "", kind: str = "gguf", sort: str = "downloads") -> dict[str, Any]:
+    return {"results": hf.search(q, "gguf" if kind == "gguf" else "openvino", sort)}
+
+
+@app.get("/api/hf/files")
+def hf_files(repo: str, kind: str = "gguf") -> dict[str, Any]:
+    res = hf.repo_files(repo, "gguf" if kind == "gguf" else "openvino")
+    st = manager.status()
+    avail = devices.ram()["available"] + (st.get("rss") or 0)
+    for e in res["entries"]:
+        need = models.ram_need(e["size"], 4096 if kind == "openvino" else 8192, kind)
+        e["ram_need"] = need
+        e["ram_light"] = models.ram_light(need, avail)
+        if kind == "gguf":
+            e["ssd"] = models.ssd_estimate(e["size"], 4096, avail, models.moe_fraction(name=repo + " " + e["name"]))
+    res["ram_available"] = avail
+    res["ram_total"] = devices.ram()["total"]
+    return res
+
+
+@app.get("/api/hf/recommended")
+def hf_recommended() -> dict[str, Any]:
+    return {"items": hf.RECOMMENDED}
+
+
+@app.get("/api/hf/resolve")
+def hf_resolve(url: str) -> dict[str, Any]:
+    """Eingefuegten Hugging-Face-Link auswerten: GGUF-/OpenVINO-Repo oder Originalmodell (-> Varianten)."""
+    return hf.resolve_link(url)
+
+
+@app.get("/api/downloads")
+def list_downloads() -> dict[str, Any]:
+    return {"jobs": hf.downloads.list()}
+
+
+@app.post("/api/downloads")
+def add_download(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    repo = str(payload.get("repo", ""))
+    kind = "gguf" if payload.get("kind") == "gguf" else "openvino"
+    files = payload.get("files") or None
+    if kind == "gguf" and not files:
+        raise HTTPException(400, "Keine Datei ausgewählt.")
+    job = hf.downloads.add(repo, kind, files, str(payload.get("label") or repo), int(payload.get("total") or 0))
+    return {"ok": True, "job": job}
+
+
+@app.post("/api/downloads/{jid}/cancel")
+def cancel_download(jid: str) -> dict[str, Any]:
+    return {"ok": hf.downloads.cancel(jid)}
+
+
+@app.post("/api/downloads/{jid}/pause")
+def pause_download(jid: str) -> dict[str, Any]:
+    return {"ok": hf.downloads.pause(jid)}
+
+
+@app.post("/api/downloads/{jid}/resume")
+def resume_download(jid: str) -> dict[str, Any]:
+    return {"ok": hf.downloads.resume(jid)}
+
+
+@app.post("/api/downloads/clear")
+def clear_downloads() -> dict[str, Any]:
+    hf.downloads.clear_finished()
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- Chat
+ACTIVE_CHATS: set[asyncio.Event] = set()
+
+
+class ChatJob:
+    """Eine Antwort, die im Server erzeugt wird - unabhängig vom Browser.
+
+    Lädt man die Seite neu (Strg+R) oder bricht die Verbindung ab, läuft die Antwort weiter;
+    der Browser hängt sich danach wieder an (/api/chat/jobs/<id>/stream?from=N) und bekommt
+    alle Teile, die er verpasst hat."""
+
+    def __init__(self, jid: str, chat_id: str) -> None:
+        self.id, self.chat_id = jid, chat_id
+        self.events: list[str] = []
+        self.done = False
+        self.created = time.time()
+        self.finished: float | None = None
+        self.stop_ev = asyncio.Event()
+        self.changed = asyncio.Event()
+        self.task: asyncio.Task | None = None
+
+    def push(self, obj: dict[str, Any]) -> None:
+        self.events.append(_sse(obj))
+        self.changed.set()
+
+    def finish(self) -> None:
+        self.done = True
+        self.finished = time.time()
+        self.changed.set()
+
+
+CHAT_JOBS: dict[str, ChatJob] = {}
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+
+def _prune_chat_jobs() -> None:
+    now = time.time()
+    for jid, j in list(CHAT_JOBS.items()):
+        if j.done and j.finished and now - j.finished > 1800:  # 30 min aufheben
+            CHAT_JOBS.pop(jid, None)
+    done = sorted((j for j in CHAT_JOBS.values() if j.done), key=lambda j: j.finished or 0)
+    for j in done[:-30]:
+        CHAT_JOBS.pop(j.id, None)
+
+
+def _sse(obj: dict[str, Any]) -> str:
+    return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+
+async def _produce(job: ChatJob, base: str, body: dict[str, Any], fmt: str) -> None:
+    stop_ev = job.stop_ev
+    ACTIVE_CHATS.add(stop_ev)
+    t0 = time.perf_counter()
+    first: float | None = None
+    n_chunks = 0
+    usage: dict[str, Any] = {}
+    timings: dict[str, Any] = {}
+    stopped = False
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5), trust_env=False) as client:
+            async with client.stream("POST", base + "/v1/chat/completions", json=body) as r:
+                if r.status_code != 200:
+                    raw = (await r.aread()).decode("utf-8", "replace")
+                    try:
+                        err = json.loads(raw).get("error")
+                        err = err.get("message") if isinstance(err, dict) else err
+                    except (ValueError, AttributeError):
+                        err = raw
+                    job.push({"type": "error", "message": _friendly_chat_error(str(err or raw))})
+                    return
+                async for line in r.aiter_lines():
+                    if stop_ev.is_set():
+                        stopped = True
+                        break
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data)
+                    except ValueError:
+                        continue
+                    if obj.get("error"):
+                        e = obj["error"]
+                        job.push({"type": "error", "message": _friendly_chat_error(
+                            e.get("message") if isinstance(e, dict) else str(e))})
+                        return
+                    if obj.get("usage"):
+                        usage = obj["usage"]
+                    if obj.get("timings"):
+                        timings = obj["timings"]
+                    for ch in obj.get("choices") or []:
+                        delta = ch.get("delta") or {}
+                        for key, typ in (("reasoning_content", "think"), ("content", "delta")):
+                            txt = delta.get(key)
+                            if txt:
+                                if first is None:
+                                    first = time.perf_counter()
+                                n_chunks += 1
+                                job.push({"type": typ, "text": txt})
+        if stopped and fmt == "openvino":
+            try:
+                async with httpx.AsyncClient(timeout=3, trust_env=False) as c:
+                    await c.post(base + "/v1/cancel")
+            except httpx.HTTPError:
+                pass
+        end = time.perf_counter()
+        tokens = int(usage.get("completion_tokens") or timings.get("predicted_n") or n_chunks)
+        ttft = (first - t0) if first else None
+        gen_time = (end - first) if first else None
+        tps = None
+        if timings.get("predicted_per_second"):
+            tps = float(timings["predicted_per_second"])
+        elif usage.get("tokens_per_second"):
+            tps = float(usage["tokens_per_second"])
+        elif gen_time and tokens > 1:
+            tps = (tokens - 1) / gen_time
+        job.push({"type": "done", "stopped": stopped,
+                  "stats": {"tokens": tokens, "ttft": ttft, "tps": tps, "total": end - t0,
+                            "prompt_tokens": usage.get("prompt_tokens") or timings.get("prompt_n")}})
+    except httpx.HTTPError as exc:
+        log.warning("Chat-Verbindung zur Engine verloren: %s", exc)
+        job.push({"type": "error", "message": "Verbindung zur Engine verloren. Ist das Modell noch geladen?"})
+    except asyncio.CancelledError:
+        job.push({"type": "error", "message": "Der Server wurde beendet."})
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Chat-Fehler")
+        job.push({"type": "error", "message": f"Unerwarteter Fehler: {exc}"})
+    finally:
+        ACTIVE_CHATS.discard(stop_ev)
+        job.finish()
+
+
+async def _follow(job: ChatJob, start: int) -> Any:
+    """Liefert die Teile der Antwort ab Position `start` - verpasste sofort, neue live."""
+    i = max(0, start)
+    idle = 0.0
+    while True:
+        if i < len(job.events):
+            yield "".join(job.events[i:])
+            i = len(job.events)
+            idle = 0.0
+        if job.done and i >= len(job.events):
+            return
+        job.changed.clear()
+        if i < len(job.events) or job.done:
+            continue
+        try:  # mehrere Zuhörer möglich (z. B. zwei Tabs) -> kurzes Timeout statt Verlass auf clear()
+            await asyncio.wait_for(job.changed.wait(), timeout=0.5)
+        except asyncio.TimeoutError:
+            idle += 0.5
+            if idle >= 15:
+                idle = 0.0
+                yield ": keepalive\n\n"  # hält die Verbindung offen
+
+
+def _stream(job: ChatJob, start: int) -> StreamingResponse:
+    return StreamingResponse(_follow(job, start), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                                      "X-Chat-Job": job.id})
+
+
+@app.post("/api/chat")
+async def chat(payload: dict[str, Any] = Body(...)) -> Any:
+    base = manager.base_url()
+    if not base:
+        st = manager.state["state"]
+        msg = "Das Modell wird noch geladen - bitte kurz warten." if st == "loading" else \
+            "Kein Modell geladen. Bitte unter \"Meine Modelle\" ein Modell laden."
+        raise HTTPException(409, msg)
+    messages = payload.get("messages") or []
+    body: dict[str, Any] = {"messages": messages, "stream": True,
+                            "stream_options": {"include_usage": True}}
+    if payload.get("temperature") is not None:
+        body["temperature"] = float(payload["temperature"])
+    if payload.get("max_tokens"):
+        body["max_tokens"] = int(payload["max_tokens"])
+    jid = str(payload.get("job_id") or "")
+    if not JOB_ID_RE.match(jid):
+        jid = uuid.uuid4().hex[:16]
+    if jid in CHAT_JOBS:  # doppelt gesendet (z. B. nach Verbindungsabbruch): einfach anhängen
+        return _stream(CHAT_JOBS[jid], 0)
+    _prune_chat_jobs()
+    job = ChatJob(jid, str(payload.get("chat_id") or ""))
+    CHAT_JOBS[jid] = job
+    job.task = asyncio.create_task(_produce(job, base, body, manager.state["format"]))
+    return _stream(job, 0)
+
+
+@app.get("/api/chat/jobs")
+def chat_jobs() -> dict[str, Any]:
+    return {"jobs": [{"id": j.id, "chat_id": j.chat_id, "done": j.done, "events": len(j.events)}
+                     for j in CHAT_JOBS.values()]}
+
+
+@app.get("/api/chat/jobs/{jid}/stream")
+async def chat_job_stream(jid: str, start: int = Query(0, alias="from")) -> Any:
+    job = CHAT_JOBS.get(jid)
+    if not job:
+        raise HTTPException(404, "Diese Antwort ist nicht mehr vorhanden (Server wurde neu gestartet).")
+    return _stream(job, start)
+
+
+def _friendly_chat_error(msg: str) -> str:
+    m = msg.lower()
+    if "exceed" in m and "context" in m or "context size" in m or "context length" in m:
+        return ("Der Chat ist länger als die Kontextgrösse des Modells. Neuen Chat beginnen oder das Modell "
+                "mit grösserem Kontext laden. (" + msg[:200] + ")")
+    if "image" in m and ("not supported" in m or "mmproj" in m or "multimodal" in m):
+        return "Dieses Modell kann keine Bilder verarbeiten (mmproj-Datei fehlt oder wurde nicht geladen)."
+    return msg[:600] or "Unbekannter Fehler der Engine."
+
+
+@app.post("/api/chat/stop")
+async def chat_stop() -> dict[str, Any]:
+    for ev in list(ACTIVE_CHATS):
+        ev.set()
+    base = manager.base_url()
+    if base and manager.state["format"] == "openvino":
+        try:
+            async with httpx.AsyncClient(timeout=3, trust_env=False) as c:
+                await c.post(base + "/v1/cancel")
+        except httpx.HTTPError:
+            pass
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- Einstellungen
+@app.get("/api/settings")
+def get_settings() -> dict[str, Any]:
+    cfg = config.load()
+    tok = cfg.get("hf_token") or ""
+    return {"hf_token_set": bool(tok), "hf_token_preview": (tok[:4] + "..." + tok[-3:]) if len(tok) > 8 else ""}
+
+
+@app.post("/api/settings")
+def set_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    upd: dict[str, Any] = {}
+    if "hf_token" in payload:
+        upd["hf_token"] = str(payload["hf_token"] or "").strip()
+    config.save(upd)
+    return get_settings()
+
+
+@app.post("/api/cache/clear")
+def clear_cache() -> dict[str, Any]:
+    if manager.state["format"] == "openvino" and manager.state["state"] in ("loading", "ready"):
+        raise HTTPException(409, "Bitte zuerst das OpenVINO-Modell entladen.")
+    size = sum(f.stat().st_size for f in OV_CACHE_DIR.rglob("*") if f.is_file()) if OV_CACHE_DIR.exists() else 0
+    shutil.rmtree(OV_CACHE_DIR, ignore_errors=True)
+    OV_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    return {"ok": True, "freed": size}
+
+
+# --------------------------------------------------------------------------- Logs
+LOG_SOURCES = {"server": LOGS_DIR / "server.log", "engine": runner.ENGINE_LOG,
+               "downloads": hf.DL_LOG, "update": LOGS_DIR / "update.log", "start": LOGS_DIR / "start.log"}
+
+
+@app.get("/api/logs")
+def get_logs(source: str = "server", lines: int = 200) -> dict[str, Any]:
+    path = LOG_SOURCES.get(source)
+    if not path:
+        raise HTTPException(404, "Unbekannte Log-Quelle")
+    return {"source": source, "path": str(path), "lines": runner.tail(path, max(10, min(lines, 2000)))}
+
+
+# --------------------------------------------------------------------------- Diagnose
+@app.get("/api/selftest")
+def run_selftest() -> dict[str, Any]:
+    rows = selftest.run()
+    return {"results": rows, "ok": all(r["status"] != "fail" for r in rows)}
+
+
+# --------------------------------------------------------------------------- Engines aktualisieren
+UPDATE: dict[str, Any] = {"running": False, "step": "", "progress": None, "message": "", "error": None,
+                          "finished_at": None, "proc": None, "results": []}
+UPDATE_LOG = LOGS_DIR / "update.log"
+
+
+def _ulog(msg: str) -> None:
+    log.info("[Update] %s", msg)
+    with open(UPDATE_LOG, "a", encoding="utf-8") as fh:
+        fh.write(time.strftime("%H:%M:%S ") + msg + "\n")
+
+
+def _update_worker(parts: list[str]) -> None:
+    results: list[str] = []
+    errors: list[str] = []
+    try:
+        UPDATE_LOG.write_text("", encoding="utf-8")
+        _ulog("Engine-Update gestartet: " + ", ".join(parts))
+        if manager.state["state"] != "idle":
+            UPDATE["step"] = "Modell entladen"
+            _ulog("Entlade aktuelles Modell ...")
+            manager.unload()
+            time.sleep(1.0)
+        if "llamacpp" in parts:
+            UPDATE["step"] = "Neueste llama.cpp-Version ermitteln"
+            try:
+                rel = engines.latest_release()
+                _ulog(f"Neueste llama.cpp-Version: {rel['tag']}")
+                for kind in ("cpu", "vulkan"):
+                    cur = engines.engine_info(kind)
+                    label = engines.ENGINE_KINDS[kind]["label"]
+                    if cur and cur.get("tag") == rel["tag"]:
+                        results.append(f"{label}: bereits aktuell ({rel['tag']})")
+                        _ulog(results[-1])
+                        continue
+                    UPDATE["step"] = f"{label} herunterladen"
+
+                    def cb(done: int, total: int) -> None:
+                        UPDATE["progress"] = (done / total) if total else None
+                        UPDATE["message"] = f"{done / 1e6:.0f} / {total / 1e6:.0f} MB" if total else f"{done / 1e6:.0f} MB"
+
+                    try:
+                        info = engines.install(kind, rel, cb)
+                        results.append(f"{label}: aktualisiert auf {info['tag']}")
+                    except engines.EngineError as exc:
+                        errors.append(f"{label}: {exc}")
+                    _ulog((results + errors)[-1])
+                    UPDATE["progress"] = None
+                    UPDATE["message"] = ""
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"llama.cpp: {exc}")
+                _ulog(errors[-1])
+        if "openvino" in parts:
+            UPDATE["step"] = "openvino-genai aktualisieren (uv)"
+            uv = find_uv()
+            if not uv:
+                errors.append("openvino-genai: uv nicht gefunden")
+            else:
+                kw: dict[str, Any] = {"creationflags": 0x08000000} if IS_WINDOWS else {}
+                cmds = [[uv, "lock", "--upgrade-package", "openvino-genai", "--upgrade-package", "openvino",
+                         "--upgrade-package", "openvino-tokenizers"], [uv, "sync"]]
+                ok = True
+                for cmd in cmds:
+                    _ulog("$ " + " ".join(Path(cmd[0]).name if i == 0 else c for i, c in enumerate(cmd)))
+                    p = subprocess.Popen(cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         text=True, errors="replace", **kw)
+                    UPDATE["proc"] = p
+                    assert p.stdout is not None
+                    for line in p.stdout:
+                        _ulog("  " + line.rstrip())
+                    p.wait()
+                    UPDATE["proc"] = None
+                    if p.returncode != 0:
+                        ok = False
+                        errors.append(f"openvino-genai: '{cmd[1]}' fehlgeschlagen (Code {p.returncode}), "
+                                      "Details im Update-Log")
+                        break
+                if ok:
+                    results.append("openvino-genai: aktualisiert (uv lock --upgrade + uv sync)")
+                    _ulog(results[-1])
+        UPDATE["step"] = "Geräte neu erkennen"
+        devices.detect(force=True)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Update fehlgeschlagen")
+        errors.append(str(exc))
+    finally:
+        UPDATE.update({"running": False, "step": "", "progress": None, "message": "",
+                       "error": "\n".join(errors) or None, "results": results, "finished_at": time.time()})
+        _ulog("Fertig. " + ("Fehler: " + "; ".join(errors) if errors else "Alles erfolgreich."))
+
+
+@app.post("/api/engines/update")
+def update_engines(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    if UPDATE["running"]:
+        raise HTTPException(409, "Ein Update läuft bereits.")
+    parts = payload.get("parts") or ["llamacpp", "openvino"]
+    UPDATE.update({"running": True, "step": "Start", "progress": None, "message": "", "error": None,
+                   "results": [], "finished_at": None})
+    threading.Thread(target=_update_worker, args=(parts,), daemon=True, name="engine-update").start()
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- Alles stoppen
+def _exit_soon() -> None:
+    def later() -> None:
+        time.sleep(0.8)
+        srv = SERVER_HOLDER.get("server")
+        if srv is not None:
+            srv.should_exit = True
+        time.sleep(8)
+        log.warning("Webserver beendet sich nicht von selbst - erzwinge Ende.")
+        os._exit(0)
+
+    threading.Thread(target=later, daemon=True).start()
+
+
+@app.post("/api/shutdown")
+def shutdown() -> dict[str, Any]:
+    if STATE["shutting_down"]:
+        return {"ok": True}
+    STATE["shutting_down"] = True
+    log.info("\"Alles stoppen\" angefordert.")
+    _stop_everything()
+    _exit_soon()
+    return {"ok": True, "message": "Alles gestoppt"}
+
+
+# --------------------------------------------------------------------------- Statische Dateien
+app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")

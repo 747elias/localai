@@ -1,0 +1,289 @@
+# LocalAI für Linux – lokale KI-Modelle im Browser
+
+LocalAI lädt KI-Sprachmodelle von Hugging Face herunter und lässt sie **komplett lokal** auf deinem
+Laptop laufen – auf **CPU**, **GPU (Intel Arc 140V)** oder **NPU (Intel AI Boost)**.
+Bedienung über eine Weboberfläche unter <http://127.0.0.1:8765>. Nichts verlässt deinen Rechner
+(ausser den Downloads von Hugging Face/GitHub).
+
+Dies ist die **Linux-Version**. Programmcode und Weboberfläche sind identisch mit der Windows-Version;
+nur Start/Stopp-Skripte, Engine-Pakete und Treiberhinweise sind an Linux angepasst.
+
+**Voraussetzungen:** 64-Bit-Linux (x86_64 oder ARM64) mit glibc 2.35 oder neuer – z. B. Ubuntu 22.04+,
+Debian 12+, Fedora 38+, Linux Mint 21+. `curl` oder `wget` und `tar` (fast immer vorhanden).
+Für die GPU und NPU braucht es zusätzlich die Intel-Treiber (siehe *Linux-Treiber* unten) – die CPU
+funktioniert immer ohne weitere Installation.
+
+## Installation
+
+1. Das Archiv `localai-linux.tar.gz` entpacken – zum Beispiel in den persönlichen Ordner:
+   ```bash
+   tar -xzf localai-linux.tar.gz -C ~
+   ```
+   Danach liegt alles in `~/localai/`. Ein anderer Ordner funktioniert genauso (keine Pfade sind fest
+   eingebaut), solange du dort Schreibrechte hast.
+2. Starten:
+   ```bash
+   bash ~/localai/start.sh
+   ```
+   Alternativ im Dateimanager: Rechtsklick auf `start.sh` → *Als Programm ausführen*.
+
+Beim ersten Start passiert (einmalig, ca. 3–10 Minuten je nach Internet):
+
+| Schritt | Was | Grösse |
+|---|---|---|
+| 1 | `uv` (Paketverwaltung) nach `tools/uv/` | ca. 20 MB |
+| 2 | Python 3.12 nach `tools/python/` und alle Pakete (FastAPI, OpenVINO GenAI …) nach `.venv/` | ca. 400–600 MB |
+| 3 | llama.cpp (neueste Version) für CPU und Vulkan-GPU nach `engines/` | ca. 2 × 30–80 MB |
+| 4 | Webserver startet, der Browser öffnet sich automatisch | – |
+
+Alles bleibt im App-Ordner, es wird nichts systemweit installiert, **kein sudo/root nötig**.
+Ab dem zweiten Start dauert es nur noch wenige Sekunden.
+
+## Bedienung
+
+* **Terminal offen lassen** – solange es offen ist, läuft LocalAI.
+* **Meine Modelle**: Gerät (CPU/GPU/NPU) und Kontextgrösse wählen → *Laden*. Es ist immer nur EIN Modell
+  geladen; beim Laden eines anderen wird das alte sauber beendet. Die Ampel zeigt, ob das Modell in den
+  freien Arbeitsspeicher passt.
+* **Link einfügen** (oben unter *Modelle finden*): einen Hugging-Face-Link wie
+  `https://huggingface.co/Qwen/Qwen4-35B-A3B` einfügen → *Öffnen*.
+  * Link zu einem **GGUF- oder OpenVINO-Repo** → direkt die Dateiauswahl (Quantisierung, optional mmproj).
+  * Link zu einer **einzelnen .gguf-Datei** (…/blob/main/…gguf) → diese Datei ist vorausgewählt.
+  * Link zu einem **Originalmodell** (safetensors, das LocalAI nicht direkt ausführen kann) → LocalAI zeigt
+    die passenden umgewandelten **GGUF- und OpenVINO-Versionen** (bekannte Anbieter wie unsloth, bartowski,
+    ggml-org zuerst). Version anklicken → Datei wählen → *Herunterladen*.
+  * Vorausgewählt wird die grösste Version, die laut RAM-Ampel gut passt. Zusatzdateien wie `mtp-…`
+    (Multi-Token-Prediction) sind gekennzeichnet und nicht einzeln ladbar.
+* **Modelle finden**: Hugging Face durchsuchen (Tabs „GGUF“ und „OpenVINO“), Datei wählen, herunterladen.
+  Downloads laufen im Hintergrund weiter, auch wenn der Browser-Tab geschlossen ist.
+  * **Pause / Fortsetzen**: bereits geladene Teile bleiben erhalten. Nur „Abbrechen“ löscht sie.
+  * **Internet weg?** Der Download wartet („Wartet auf Verbindung …“) und läuft von selbst weiter,
+    sobald die Verbindung wieder da ist – auch nach längerer Zeit oder Standby.
+  * **LocalAI beendet** (Alles stoppen, Terminal geschlossen, Absturz)? Beim nächsten Start von
+    `start.sh` laufen unterbrochene Downloads automatisch an der gleichen Stelle weiter.
+* **Chat-Antworten laufen im Hintergrund weiter**: Seite neu laden (Strg+R), Tab schliessen oder kurz
+  keine Verbindung – die Antwort wird im Server fertig geschrieben und erscheint wieder, sobald die
+  Seite offen ist. Gestoppt wird sie nur mit dem Stopp-Knopf.
+* **Chat**: Streaming, Markdown, Codeblöcke mit Kopier-Button, Systemprompt/Temperatur/max. Tokens,
+  „Antwort stoppen“, Anzeige *Zeit bis zum ersten Token* und *Tokens/Sekunde*. Chats werden im Browser
+  gespeichert (localStorage).
+* **Einstellungen & System**: Hardware, „Engines aktualisieren“, HF-Token, Diagnose, Live-Log.
+* **Alles stoppen** (roter Button): beendet Modelle, Downloads und den Webserver.
+  Zum Neustarten wieder `start.sh` ausführen.
+* **`bash stop.sh`**: Notfall-Stopp, falls die Weboberfläche nicht mehr reagiert.
+* Wird das Terminal geschlossen oder Strg+C gedrückt, enden auch alle Modell-Prozesse automatisch.
+
+## Erstes Modell zum Testen
+
+Unter **Modelle finden → Empfohlen für diesen Laptop**:
+
+1. **Qwen3 4B Instruct 2507 (GGUF)**, Datei **Q4_K_M** (2,5 GB) → in *Meine Modelle* auf **CPU** laden.
+   Danach auch **GPU** ausprobieren.
+2. Für die NPU: **Phi-3.5 mini (NPU)** bzw. **Qwen3 8B (NPU)** (OpenVINO, INT4 „cw“) → Gerät **NPU**.
+   Der erste NPU-Start kompiliert das Modell und kann einige Minuten dauern; danach liegt das Ergebnis im
+   Cache (`cache/openvino/NPU`) und der nächste Start ist deutlich schneller.
+
+## Grosse Modelle: SSD-Modus
+
+Modelle, die **grösser als der freie Arbeitsspeicher** sind (z. B. 35B-, 50B- oder 70B-Modelle), lassen
+sich trotzdem starten: In *Meine Modelle* bei einem GGUF-Modell den Schalter **„SSD-Modus“** einschalten
+(bei zu grossen Modellen ist er schon vorgeschlagen) → *Laden*. Was nicht in den RAM passt, liest llama.cpp
+dann bei Bedarf direkt von der SSD.
+
+* **Am besten geeignet: MoE-Modelle** (Mixture of Experts, Name enthält z. B. `35B-A3B`, `30B-A3B`,
+  `235B-A22B`; LocalAI zeigt das Etikett **MoE**). Pro Wort wird nur ein kleiner Teil des Modells gebraucht,
+  und häufig genutzte Teile bleiben im RAM. Gemessen: ein 18,6-GB-MoE-Modell auf einem Rechner mit nur
+  15 GB RAM → **6–8 Tokens/s**.
+* **Grosse „dichte“ Modelle** (z. B. 32B, 50B, 70B ohne „A…B“ im Namen) brauchen für **jedes** Wort das
+  ganze Modell. Passt es nicht in den RAM, wird bei jedem Wort praktisch das ganze Modell von der SSD
+  gelesen → **extrem langsam** (mehrere Sekunden bis Minuten pro Wort). Funktioniert, ist aber nur zum
+  Ausprobieren. **Besser:** eine kleinere Quantisierung desselben Modells wählen, die in den RAM passt
+  (z. B. ein 50B-Modell als `Q3_K_M`/`IQ3_XS` mit ca. 20–22 GB statt `Q4_K_M` mit ca. 30 GB).
+* Die Karte zeigt eine **Tempo-Schätzung** (grob!) und wie viel des Modells im RAM bleibt. Auch beim
+  Herunterladen steht bei zu grossen Dateien, wie schnell sie im SSD-Modus etwa laufen würden.
+* **Weitere Einstellungen** (aufklappbar, die Standardwerte passen meist):
+  * *KV-Cache komprimieren (8 Bit)* – halbiert den Speicher für den Kontext (an).
+  * *Kleine Rechenpuffer* – spart RAM, lange Eingaben werden etwas langsamer eingelesen (an).
+  * *Warmup* – Modell beim Laden einmal durchrechnen; Laden dauert länger, erste Antwort kommt schneller (aus).
+  * *Experten auf CPU/SSD, Rest auf der GPU* – nur MoE-Modelle mit Gerät GPU (an).
+  * *CPU-Threads* – „Automatisch“ ist meist am schnellsten.
+* Tipps: Andere Programme schliessen (jeder freie GB hilft), kleineren Kontext wählen (4096), Modell auf
+  der internen SSD speichern (nicht USB-Stick/Festplatte). Dichte Modelle im SSD-Modus auf der **CPU** laden.
+* Nur für **GGUF** (llama.cpp). OpenVINO-Modelle müssen komplett in den Speicher passen.
+* Beim Laden liest llama.cpp die Datei einmal komplett durch (bei 20 GB etwa 1–2 Minuten). Die **erste
+  Antwort** danach dauert noch einmal länger (gemessen: ca. 50 s bis zum ersten Wort), weil die gebrauchten
+  Teile erst dann von der SSD kommen – ab der zweiten Antwort geht es deutlich schneller.
+
+## Geräte – was läuft wo?
+
+| Modellformat | Engine | Geräte |
+|---|---|---|
+| GGUF (`.gguf`) | llama.cpp (`llama-server`) | CPU, GPU (Vulkan) |
+| OpenVINO IR (`openvino_model.xml`) | OpenVINO GenAI (`ov_server.py`) | CPU, GPU, NPU |
+
+* **NPU**: braucht Modelle mit **symmetrischer INT4-Quantisierung**, am besten kanalweise
+  (meist „int4-cw“ im Namen). LocalAI liest die Quantisierung aus dem Modell und zeigt, ob es NPU-tauglich ist.
+* **GPU (GGUF/Vulkan)**: Mit dem Regler *GPU-Layers* lässt sich festlegen, wie viel auf der iGPU läuft.
+* **Macht Vulkan auf der GPU Probleme**, ein **OpenVINO-Modell auf der GPU** verwenden.
+* Nicht verfügbare Geräte sind ausgegraut – die Begründung nennt unter Linux direkt den fehlenden
+  Treiber bzw. das fehlende Recht und den passenden Befehl.
+
+## Linux-Treiber (nur für GPU und NPU, einmalig, braucht sudo)
+
+LocalAI selbst braucht keine Root-Rechte. Die **Treiber** für GPU und NPU gehören aber zum System und
+müssen – wie jeder Treiber – einmalig mit `sudo` installiert werden. Ohne sie läuft alles auf der CPU.
+Danach in LocalAI unter *Einstellungen & System* auf **„Geräte neu erkennen“** klicken.
+
+**Zugriffsrechte (GPU und NPU):** Dein Benutzer braucht Zugriff auf `/dev/dri/renderD*` (GPU) und
+`/dev/accel/accel0` (NPU). Auf Desktop-Systemen ist das meist schon so; sonst:
+```bash
+sudo usermod -aG render $USER
+```
+danach ab- und wieder anmelden.
+
+**GPU mit GGUF (Vulkan):** Mesa-Vulkan-Treiber – auf Desktop-Distributionen meist vorinstalliert.
+```bash
+sudo apt install mesa-vulkan-drivers libvulkan1          # Ubuntu/Debian/Mint
+sudo dnf install mesa-vulkan-drivers vulkan-loader       # Fedora
+```
+Für die Arc 140V (Lunar Lake, Xe2) wird **Mesa 24.2 oder neuer** empfohlen (Ubuntu 24.10+, Fedora 41+).
+
+**GPU mit OpenVINO:** Intel Compute Runtime (OpenCL + Level Zero).
+```bash
+sudo apt install intel-opencl-icd libze-intel-gpu1 libze1   # Ubuntu 24.10+/Debian 13
+sudo dnf install intel-compute-runtime                       # Fedora
+```
+Für Lunar Lake braucht es eine aktuelle Version (2024 Q4 oder neuer). Unter Ubuntu 24.04 liefert
+Intels Paketquelle aktuelle Versionen: `sudo add-apt-repository ppa:kobuk-team/intel-graphics`,
+danach den apt-Befehl oben.
+
+**NPU:** Linux-Kernel **6.8 oder neuer** (für Lunar Lake besser 6.11+; enthält den Kerneltreiber
+`intel_vpu`) plus Intels NPU-Treiberpakete von
+<https://github.com/intel/linux-npu-driver/releases> (dort steht pro Ubuntu-Version, welche `.deb`-Pakete
+zu installieren sind). Prüfen: `ls /dev/accel/` muss `accel0` zeigen.
+
+## Ordnerstruktur
+
+```
+localai/
+  start.sh, stop.sh, README.md, pyproject.toml, uv.lock
+  app/                  Programmcode (Python + Weboberfläche in app/static/)
+  models/gguf/<owner>--<repo>/...        heruntergeladene GGUF-Modelle
+  models/openvino/<owner>--<repo>/...    heruntergeladene OpenVINO-Modelle
+  engines/llamacpp-cpu/, engines/llamacpp-vulkan/
+  cache/                OpenVINO-Kompilate (GPU/NPU) und Hugging-Face-Zwischendateien
+  logs/                 server.log, engine.log, downloads.log, update.log, start.log
+  data/config.json      Einstellungen (HF-Token)
+  data/pids.json        laufende Prozesse (zum Aufräumen nach Abstürzen)
+  data/downloads.json   Download-Warteschlange (unterbrochene Downloads laufen weiter)
+  tools/                uv und Python 3.12
+  .venv/                Python-Pakete
+```
+
+Eigene Modelle kann man auch von Hand ablegen: `.gguf`-Dateien in einen Unterordner von `models/gguf/`,
+OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `models/openvino/`.
+
+**Deinstallieren:** LocalAI stoppen und den Ordner (z. B. `~/localai`) löschen. Sonst bleibt nichts zurück.
+
+## Probleme lösen
+
+* **Erst „Diagnose“ klicken** (Einstellungen & System). Grün = ok, gelb = Hinweis, rot = Problem.
+* **Neue Modellarchitektur wird nicht erkannt** („unknown model architecture“):
+  *Engines aktualisieren* klicken (holt die neueste llama.cpp-Version und aktualisiert openvino-genai).
+* **Modell lädt nicht**: Die Karte zeigt die echte Fehlermeldung aus dem Engine-Log. Häufig: zu wenig
+  RAM → kleinere Quantisierung, kleineren Kontext oder weniger GPU-Layers wählen.
+* **NPU/GPU ausgegraut**: Die Begründung neben dem Gerät nennt den fehlenden Treiber – siehe
+  *Linux-Treiber*. Danach „Geräte neu erkennen“.
+* **`start.sh` öffnet sich nur im Texteditor**: im Terminal `bash start.sh` ausführen.
+* **„Permission denied“**: `bash start.sh` statt `./start.sh` verwenden (dann braucht die Datei
+  kein Ausführungsrecht).
+* **Browser öffnet sich nicht**: <http://127.0.0.1:8765> von Hand öffnen.
+* **„Port 8765 belegt“**: Ein anderes Programm nutzt den Port – `bash stop.sh` ausführen oder neu starten.
+* **Logs**: `logs/` bzw. in der Oberfläche unter *Live-Log*.
+
+## Technik & getroffene Entscheidungen
+
+* **Backend**: Python 3.12, FastAPI, uvicorn; verwaltet mit `uv` (`pyproject.toml`, `uv.lock`).
+  Alle Pfade relativ zum Ordner der `start.sh` (pathlib); alles bindet nur an `127.0.0.1`.
+* **Frontend**: reines HTML/CSS/JavaScript ohne Build-Schritt, eigener kleiner Markdown-Renderer.
+* **Ports**: Weboberfläche 8765, Engines ab 8781 (erster freier Port wird automatisch gewählt).
+* **llama.cpp**: llama.cpp veröffentlicht seit 2026 zwei Arten von Releases: Builds (`b12980` …, als
+  Vorabversion markiert) mit allen Programmpaketen und offizielle Versionen (`v1.1.1` …), die nur auf einen
+  Build verweisen (`nightly-tag.txt`). `releases/latest` liefert deshalb eine Version **ohne** Programmpakete.
+  LocalAI nimmt den **neuesten Build mit passenden Paketen** (`bin-ubuntu-x64.tar.gz` / `bin-ubuntu-vulkan-x64.tar.gz`,
+  per Muster gesucht) – wichtig für brandneue Modellarchitekturen. Reihenfolge: GitHub-API Release-Liste →
+  API `releases/latest` + Verweis → Release-Webseite (falls das API-Limit erreicht ist). Start mit
+  `--host 127.0.0.1 --port … -c … -ngl … --jinja` (CPU: `-ngl 0`, GPU: Standard „alle“ = 999).
+  Ist eine `mmproj`-Datei vorhanden, kann sie optional mitgeladen werden (Bilder im Chat).
+* **OpenVINO GenAI**: eigener OpenAI-kompatibler Server `app/ov_server.py` (`/v1/chat/completions` inkl.
+  Streaming, `/v1/models`) um `openvino_genai.LLMPipeline`. Chatverlauf wird als `ChatHistory` übergeben,
+  das Chat-Template des Modells wird automatisch angewendet.
+  * **NPU**: `MAX_PROMPT_LEN` und `MIN_RESPONSE_LEN` werden als Pipeline-Eigenschaften gesetzt
+    (aus dem Quellcode von openvino.genai 2026.5 geprüft; Standardwerte dort 1024/128).
+    LocalAI nutzt: `MIN_RESPONSE_LEN = Kontext/4`, `MAX_PROMPT_LEN = Kontext − MIN_RESPONSE_LEN`
+    (bei Kontext 4096 also 3072/1024).
+  * **Cache**: `CACHE_DIR` = `cache/openvino/<GERÄT>` für GPU und NPU (CPU kompiliert schnell und
+    braucht keinen Cache – das spart Speicherplatz).
+* **Geräteerkennung**: `openvino.Core().available_devices` in einem separaten Prozess (so sperrt der
+  Webserver keine OpenVINO-DLLs und das Update kann sie ersetzen); Vulkan-GPU über
+  `llama-server --list-devices`.
+* **Antworten im Hintergrund**: `/api/chat` startet die Erzeugung als Hintergrund-Aufgabe im Server
+  (`ChatJob`), die Browser-Verbindung schaut nur zu. Jede Antwort hat eine ID (im Chat im Browser
+  gespeichert); nach Neuladen/Abbruch holt die Seite über `/api/chat/jobs/<id>/stream?from=N` die
+  verpassten Teile nach. Fertige Antworten hält der Server 30 Minuten bereit; der Zwischenstand wird
+  zusätzlich alle 1,5 s im Browser gespeichert.
+* **Download-Zustand**: `data/downloads.json` (Warteschlange, pausierte und unterbrochene Downloads);
+  fertige 16-MB-Stücke stehen in `<datei>.part.json`, damit nach einer Unterbrechung höchstens die
+  gerade laufenden Stücke neu geladen werden. Netzwerkfehler werden unbegrenzt wiederholt,
+  endgültige Fehler (Zugriff verweigert, nicht gefunden, Festplatte voll) beenden den Download, die
+  Teile bleiben für „Erneut versuchen“ erhalten.
+* **Downloads**: eigener paralleler Downloader (`app/hf_worker.py`) in einem eigenen Prozess (sauber
+  abbrechbar). Jede Datei wird in 16-MB-Stücke geteilt, die über **8 gleichzeitige Verbindungen**
+  (Range-Requests) geladen werden – eine einzelne Verbindung zum HF-CDN schafft über WLAN oft nur
+  2–4 MB/s. Abgebrochene Verbindungen (WLAN-Aussetzer) werden an der Abbruchstelle fortgesetzt; abgelaufene CDN-Links werden neu angefordert; die Dateigrösse wird am
+  Ende geprüft. Anzahl Verbindungen änderbar über die Umgebungsvariable `LOCALAI_DL_CONNECTIONS`.
+  Fortschritt/Geschwindigkeit/Restzeit meldet der Download-Prozess; Warteschlange, immer ein
+  Download gleichzeitig. Mehrteilige GGUF-Dateien (`-00001-of-0000N`) gelten als EIN Eintrag.
+  OpenVINO-Repos werden vollständig geladen. Bild-/Multimodal-OpenVINO-Modelle (VLM) werden erkannt
+  und als „nicht unterstützt“ markiert, weil der Chat `LLMPipeline` (Text) nutzt.
+* **SSD-Modus** (Technik): llama-server mit `--load-mode mmap` (Datei nur einblenden; das Betriebssystem
+  lädt fehlende Seiten bei Bedarf und verdrängt selten genutzte – die Automatik schaltet mmap bei manchen
+  GPU-Backends sonst ab), `--no-repack` (sonst kopiert llama.cpp Gewichte für die CPU in eigenen RAM und
+  hebelt das Einblenden aus), `-fa on -ctk q8_0 -ctv q8_0`, `-b 256 -ub 256`, `--no-warmup`, optional
+  `-t N` und bei MoE + GPU `--cpu-moe` (+ `-ngl 999`). Optionen, die die installierte llama.cpp-Version
+  nicht kennt, werden anhand von `llama-server --help` weggelassen (aus dem Quellcode von llama.cpp,
+  `common/arg.cpp` und `src/llama-mmap.cpp`, Dezember 2026, geprüft).
+  Tempo-Schätzung: Anteil im RAM = (freier RAM − KV-Cache − 1,5 GB) / Modellgrösse; MoE-Anteil pro Token
+  aus den GGUF-Metadaten (`expert_count`/`expert_used_count`) bzw. aus dem Namen (`30B-A3B`); dicht:
+  nachzulesende Menge ≈ ganzes Modell pro Token (gemessen: beim Durchlesen verdrängt das System genau
+  die Teile, die als Nächstes gebraucht werden), MoE: Anteil pro Token × (fehlender Anteil)³;
+  0,8 GB/s effektives Lesen bei Seitenfehlern, 35 GB/s RAM-Bandbreite. Kalibriert an zwei Messungen
+  (18,6-GB-MoE und 19,8-GB-dichtes Modell auf 15 GB RAM). Der eingeblendete Datei-Cache eines geladenen
+  Modells zählt nicht als „privater“ Engine-Speicher (sonst würde freier RAM doppelt gezählt).
+* **RAM-Ampel**: Bedarf ≈ Dateigrösse × 1,05 + KV-Cache (ca. 0,75 GB je 8k Kontext) + 0,8–1,2 GB Puffer;
+  grün ≤ 80 % des freien RAMs, gelb ≤ 100 %, sonst rot. Der RAM eines gerade geladenen Modells zählt als frei,
+  weil es beim Laden eines anderen beendet wird. Grobe Schätzung!
+* **Prozesse**: siehe *Linux-Besonderheiten* unten. Zusätzlich `data/pids.json`: beim Start werden verwaiste Prozesse aufgeräumt.
+  „Alles stoppen“ beendet ganze Prozessbäume (psutil).
+* **Engines aktualisieren**: lädt die neueste llama.cpp-Version (ersetzt den Ordner atomar) und führt
+  `uv lock --upgrade-package openvino-genai … ` + `uv sync` aus. Ein geladenes Modell wird vorher entladen.
+* **Empfohlene Modelle** (per HF-API auf Existenz geprüft, Dezember 2026):
+  `OpenVINO/Qwen3-8B-int4-cw-ov` (NPU), `OpenVINO/Phi-3.5-mini-instruct-int4-cw-ov` (NPU),
+  `OpenVINO/Qwen3-4B-int4-ov` (GPU), `unsloth/Qwen3-4B-Instruct-2507-GGUF` (CPU/GPU),
+  `unsloth/gemma-3-4b-it-GGUF` (mit Bildverständnis), `unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF` (MoE, CPU).
+* **Linux-Besonderheiten**:
+  * llama.cpp: offizielle Pakete `llama-<build>-bin-ubuntu-x64.tar.gz` und
+    `…-bin-ubuntu-vulkan-x64.tar.gz` (bzw. `arm64`), Namen aus dem Release-Workflow von llama.cpp.
+    Die Programme finden ihre Bibliotheken über `$ORIGIN`; LocalAI setzt zusätzlich `LD_LIBRARY_PATH`.
+    Gebaut auf Ubuntu 22.04 → läuft auf Systemen mit glibc ≥ 2.35.
+  * Prozesse: Unterprozesse bekommen `PR_SET_PDEATHSIG` – endet der Webserver (auch bei Absturz), enden
+    Modelle und Downloads automatisch. Schliessen des Terminals (SIGHUP) beendet LocalAI sauber.
+  * `stop.sh` beendet zusätzlich jeden Prozess, dessen Programmdatei im App-Ordner liegt.
+  * Die Visual-C++-Laufzeit (`msvc-runtime`) wird unter Linux nicht installiert.
+* **Getestet** unter Linux (x86_64, nur CPU – keine Intel-GPU/NPU vorhanden): Frischinstallation aus dem
+  Archiv mit `start.sh` (uv, Python, Pakete), alle API-Endpunkte, Suche/Link einfügen, parallele
+  Downloads inkl. Pause/Fortsetzen/Neustart und Prüfsummen, Laden/Chatten/Stoppen mit GGUF (llama.cpp)
+  und OpenVINO (CPU), Antworten im Hintergrund bei Neuladen der Seite, „Alles stoppen“, `stop.sh`,
+  Terminal schliessen, Engine-Installation aus einem `.tar.gz`-Paket. **Nicht** getestet werden konnten:
+  Vulkan-GPU, OpenVINO-GPU und NPU (keine Hardware) sowie der echte Download der llama.cpp-Pakete von
+  GitHub (in der Testumgebung gesperrt).

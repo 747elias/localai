@@ -1,0 +1,131 @@
+"""Startpunkt: python -m app [--open-browser]"""
+from __future__ import annotations
+
+import argparse
+import logging
+import logging.handlers
+import os
+import socket
+import sys
+import threading
+import time
+import webbrowser
+
+import httpx
+
+from .paths import LOGS_DIR, WEB_HOST, WEB_PORT, ensure_dirs
+
+URL = f"http://{WEB_HOST}:{WEB_PORT}"
+
+
+def setup_logging() -> None:
+    ensure_dirs()
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    fh = logging.handlers.RotatingFileHandler(LOGS_DIR / "server.log", maxBytes=2_000_000, backupCount=3,
+                                              encoding="utf-8")
+    fh.setFormatter(fmt)
+    root.addHandler(fh)
+    ch = logging.StreamHandler(sys.stdout)
+    ch.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
+    ch.setLevel(logging.INFO)
+    root.addHandler(ch)
+    for noisy in ("httpx", "httpcore", "uvicorn.access"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+def is_running() -> bool:
+    try:
+        r = httpx.get(URL + "/api/health", timeout=2, trust_env=False)
+        return r.status_code == 200 and r.json().get("app") == "localai"
+    except (httpx.HTTPError, ValueError):
+        return False
+
+
+def port_busy() -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if os.name != "nt":  # wie uvicorn: TIME_WAIT-Reste nicht als "belegt" werten
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((WEB_HOST, WEB_PORT))
+            return False
+        except OSError:
+            return True
+
+
+def open_browser_when_ready() -> None:
+    def run() -> None:
+        for _ in range(120):
+            if is_running():
+                webbrowser.open(URL)
+                return
+            time.sleep(0.5)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="LocalAI Webserver")
+    ap.add_argument("--open-browser", action="store_true")
+    args = ap.parse_args()
+
+    if is_running():
+        print("LocalAI laeuft bereits - oeffne nur den Browser.")
+        if args.open_browser:
+            webbrowser.open(URL)
+        return 0
+    for _ in range(20):  # alter Server beendet sich evtl. gerade noch
+        if not port_busy():
+            break
+        time.sleep(0.5)
+    if is_running():
+        print("LocalAI laeuft bereits - oeffne nur den Browser.")
+        if args.open_browser:
+            webbrowser.open(URL)
+        return 0
+    if port_busy():
+        print(f"FEHLER: Port {WEB_PORT} ist von einem anderen Programm belegt. LocalAI kann nicht starten.")
+        return 3
+
+    setup_logging()
+    log = logging.getLogger("localai")
+    log.info("Starte LocalAI auf %s (Ordner: %s)", URL, os.getcwd())
+
+    from . import proc
+    from .server import SERVER_HOLDER, app
+    import uvicorn
+
+    proc.setup_job_object()
+    cfg = uvicorn.Config(app, host=WEB_HOST, port=WEB_PORT, log_config=None, log_level="info", access_log=False,
+                         timeout_graceful_shutdown=5)
+    server = uvicorn.Server(cfg)
+    SERVER_HOLDER["server"] = server
+    if args.open_browser:
+        open_browser_when_ready()
+    if os.name != "nt":
+        # Terminal geschlossen (SIGHUP) -> sauber beenden wie bei Strg+C (Modelle beenden,
+        # Download-Zustand speichern)
+        import signal
+
+        def _hup(*_: object) -> None:
+            server.should_exit = True
+
+        try:
+            signal.signal(signal.SIGHUP, _hup)
+        except (ValueError, OSError):
+            pass
+    print()
+    print("  LocalAI laeuft:  " + URL)
+    if os.name == "nt":
+        print("  Dieses Fenster offen lassen. Beenden: Button 'Alles stoppen' oder Fenster schliessen.")
+    else:
+        print("  Dieses Terminal offen lassen. Beenden: Button 'Alles stoppen', Strg+C oder Terminal schliessen.")
+    print()
+    server.run()
+    log.info("LocalAI beendet.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

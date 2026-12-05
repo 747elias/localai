@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LocalAI</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%236d5dfc'/><text x='16' y='22' font-size='16' text-anchor='middle' fill='white' font-family='Arial' font-weight='bold'>AI</text></svg>">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">AI</span><span>LocalAI</span></div>
+  <div class="status-pill" id="statusPill" title="Aktuell geladenes Modell">
+    <span class="dot" id="statusDot"></span>
+    <span id="statusText">Kein Modell geladen</span>
+  </div>
+  <div class="ram" title="Arbeitsspeicher (belegt / gesamt)">
+    <span class="ram-label">RAM</span>
+    <div class="bar"><div class="fill" id="ramFill"></div></div>
+    <span id="ramText">–</span>
+  </div>
+  <button class="btn danger big" id="stopAllBtn" title="Alle Modelle, Downloads und den Webserver beenden">&#9632; Alles stoppen</button>
+</header>
+
+<nav class="tabs" id="tabs">
+  <a href="#models" data-tab="models">Meine Modelle</a>
+  <a href="#hub" data-tab="hub">Modelle finden <span class="badge hidden" id="dlBadge">0</span></a>
+  <a href="#chat" data-tab="chat">Chat</a>
+  <a href="#settings" data-tab="settings">Einstellungen &amp; System</a>
+</nav>
+
+<main>
+  <!-- ====================== Meine Modelle ====================== -->
+  <section id="tab-models" class="tab">
+    <div class="section-head">
+      <h2>Meine Modelle</h2>
+      <div class="row gap">
+        <span class="muted" id="modelsSummary"></span>
+        <button class="btn" id="refreshModelsBtn">Aktualisieren</button>
+      </div>
+    </div>
+    <div id="unsupportedNote" class="note warn hidden"></div>
+    <div id="modelsList" class="cards"></div>
+    <div id="modelsEmpty" class="empty hidden">
+      <h3>Noch keine Modelle vorhanden</h3>
+      <p>Unter <a href="#hub">Modelle finden</a> kannst du Modelle von Hugging Face herunterladen.
+        Für den ersten Test eignet sich ein Modell aus „Empfohlen für diesen Laptop“.</p>
+    </div>
+  </section>
+
+  <!-- ====================== Hugging Face ====================== -->
+  <section id="tab-hub" class="tab hidden">
+    <div class="panel link-panel">
+      <h3>Link von Hugging Face einfügen</h3>
+      <form class="search-row" id="linkForm">
+        <input type="text" id="linkInput" placeholder="https://huggingface.co/Qwen/Qwen4-35B-A3B" autocomplete="off" spellcheck="false">
+        <button class="btn primary" type="submit">Öffnen</button>
+      </form>
+      <p class="muted small-text">Link zu einem Modell (oder einer einzelnen .gguf-Datei) einfügen. Danach wählst du, was genau
+        heruntergeladen wird. Ist es ein Originalmodell, zeigt LocalAI die passenden GGUF- und OpenVINO-Versionen.</p>
+    </div>
+    <div id="downloadsBox" class="panel hidden">
+      <div class="section-head small">
+        <h3>Downloads</h3>
+        <button class="btn small" id="clearDownloadsBtn">Erledigte entfernen</button>
+      </div>
+      <div id="downloadsList"></div>
+    </div>
+
+    <div class="subtabs" id="hubKind">
+      <button class="subtab active" data-kind="gguf">GGUF (CPU/GPU)</button>
+      <button class="subtab" data-kind="openvino">OpenVINO (CPU/GPU/NPU)</button>
+    </div>
+
+    <div class="panel">
+      <h3>Empfohlen für diesen Laptop</h3>
+      <p class="muted small-text">Ausgewählt für Intel Core Ultra 7 258V mit 32 GB RAM. Klick auf „Ansehen“ zeigt die Dateien.</p>
+      <div id="recommended" class="rec-grid"></div>
+    </div>
+
+    <div class="panel">
+      <form class="search-row" id="searchForm">
+        <input type="search" id="searchInput" placeholder="Modell suchen, z. B. qwen3, gemma, llama ..." autocomplete="off">
+        <select id="sortSelect" title="Sortierung">
+          <option value="downloads">Downloads</option>
+          <option value="likes">Likes</option>
+          <option value="lastModified">Zuletzt aktualisiert</option>
+          <option value="trendingScore">Im Trend</option>
+        </select>
+        <button class="btn primary" type="submit">Suchen</button>
+      </form>
+      <div id="searchStatus" class="muted"></div>
+      <div id="searchResults" class="result-list"></div>
+    </div>
+  </section>
+
+  <!-- ====================== Chat ====================== -->
+  <section id="tab-chat" class="tab hidden">
+    <div class="chat-layout">
+      <aside class="chat-side">
+        <button class="btn primary wide" id="newChatBtn">+ Neuer Chat</button>
+        <div id="chatList" class="chat-list"></div>
+      </aside>
+      <div class="chat-main">
+        <div class="chat-toolbar">
+          <div class="chat-title" id="chatTitle">Chat</div>
+          <button class="btn small" id="chatSettingsBtn">Einstellungen</button>
+        </div>
+        <div id="chatSettings" class="chat-settings hidden">
+          <label>Systemprompt
+            <textarea id="sysPrompt" rows="3" placeholder="z. B.: Du bist ein hilfreicher Assistent. Antworte auf Deutsch."></textarea>
+          </label>
+          <div class="row gap wrap">
+            <label class="grow">Temperatur: <b id="tempVal">0.7</b>
+              <input type="range" id="temperature" min="0" max="2" step="0.05" value="0.7">
+            </label>
+            <label>Max. Tokens
+              <input type="number" id="maxTokens" min="16" max="65536" step="16" value="2048">
+            </label>
+          </div>
+          <p class="muted small-text">Temperatur 0 = immer gleiche, sachliche Antworten; höher = kreativer.</p>
+        </div>
+        <div id="messages" class="messages"></div>
+        <div id="noModelHint" class="note hidden">Kein Modell geladen. Bitte zuerst unter <a href="#models">Meine Modelle</a> ein Modell laden.</div>
+        <form id="composer" class="composer">
+          <div id="attachPreview" class="attach-preview hidden"></div>
+          <div class="composer-row">
+            <label class="btn icon hidden" id="attachBtn" title="Bild anhängen (nur Modelle mit Bildverständnis)">
+              &#128206;<input type="file" id="attachInput" accept="image/*" hidden>
+            </label>
+            <textarea id="input" rows="1" placeholder="Nachricht eingeben ... (Enter = senden, Shift+Enter = neue Zeile)"></textarea>
+            <button class="btn primary" id="sendBtn" type="submit">Senden</button>
+            <button class="btn danger hidden" id="stopGenBtn" type="button">&#9632; Antwort stoppen</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <!-- ====================== Einstellungen ====================== -->
+  <section id="tab-settings" class="tab hidden">
+    <div class="grid2">
+      <div class="panel">
+        <h3>Hardware</h3>
+        <div id="hwInfo" class="kv"></div>
+        <button class="btn small" id="redetectBtn">Geräte neu erkennen</button>
+      </div>
+      <div class="panel">
+        <h3>Engines</h3>
+        <div id="engineInfo" class="kv"></div>
+        <p class="muted small-text">Für brandneue Modellarchitekturen die Engines aktualisieren
+          (holt die neueste llama.cpp-Version und aktualisiert openvino-genai). Ein geladenes Modell wird dabei entladen.</p>
+        <button class="btn primary" id="updateEnginesBtn">Engines aktualisieren</button>
+        <div id="updateStatus" class="update-status"></div>
+        <div class="note small-text">Tipp: Macht Vulkan auf der GPU Probleme (Absturz, falsche Ausgabe),
+          ein <b>OpenVINO-Modell auf der GPU</b> verwenden.</div>
+      </div>
+      <div class="panel">
+        <h3>Hugging Face Token</h3>
+        <p class="muted small-text">Nur nötig für zugangsbeschränkte Modelle (z. B. Llama). Token unter
+          huggingface.co → Settings → Access Tokens erstellen (Typ „Read“). Wird nur lokal in data\config.json gespeichert.</p>
+        <div class="row gap">
+          <input type="password" id="hfToken" placeholder="hf_..." autocomplete="off" class="grow">
+          <button class="btn primary" id="saveTokenBtn">Speichern</button>
+          <button class="btn" id="clearTokenBtn">Entfernen</button>
+        </div>
+        <div id="tokenStatus" class="muted small-text"></div>
+      </div>
+      <div class="panel">
+        <h3>Diagnose</h3>
+        <p class="muted small-text">Prüft Python/uv, Engines, Geräte, Internet und Ports.</p>
+        <button class="btn primary" id="selftestBtn">Diagnose starten</button>
+        <div id="selftestResults" class="selftest"></div>
+      </div>
+      <div class="panel">
+        <h3>Speicher &amp; Cache</h3>
+        <p class="muted small-text">OpenVINO speichert kompilierte Modelle (GPU/NPU) in cache\ – dadurch startet ein Modell beim zweiten Mal schneller.</p>
+        <button class="btn" id="clearCacheBtn">OpenVINO-Cache leeren</button>
+        <span id="cacheStatus" class="muted small-text"></span>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="section-head small">
+        <h3>Live-Log</h3>
+        <div class="row gap">
+          <select id="logSource">
+            <option value="server">Webserver</option>
+            <option value="engine">Engine (Modell)</option>
+            <option value="downloads">Downloads</option>
+            <option value="update">Engine-Update</option>
+            <option value="start">Start-Protokoll</option>
+          </select>
+          <label class="row gap small-text"><input type="checkbox" id="logAuto" checked> automatisch</label>
+        </div>
+      </div>
+      <pre id="logView" class="log"></pre>
+    </div>
+  </section>
+</main>
+
+<div id="toasts" class="toasts"></div>
+
+<div id="stoppedOverlay" class="overlay hidden">
+  <div class="overlay-box">
+    <div class="big-icon">&#9632;</div>
+    <h2>Alles gestoppt</h2>
+    <p>Alle Modelle, Downloads und der Webserver wurden beendet.</p>
+    <p><b>Zum Neustarten <span class="start-script">start.bat</span> ausführen.</b></p>
+    <p class="muted small-text">Dieses Browserfenster kann geschlossen werden.</p>
+  </div>
+</div>
+
+<div id="modal" class="overlay hidden">
+  <div class="modal-box">
+    <div class="modal-head"><h3 id="modalTitle"></h3><button class="btn icon" id="modalClose">&#10005;</button></div>
+    <div id="modalBody" class="modal-body"></div>
+  </div>
+</div>
+
+<script src="markdown.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

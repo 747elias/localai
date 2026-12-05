@@ -1,0 +1,4 @@
+# Windows-Batchdateien: exakt CRLF speichern (keine Umwandlung durch git / GitHub-ZIP)
+*.bat -text
+# Linux-Skripte: immer LF
+*.sh text eol=lf
