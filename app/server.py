@@ -21,7 +21,7 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import APP_VERSION, config, devices, engines, hf, lan, models, monitor, proc, runner, selftest, selfupdate, stats, voice
+from . import APP_VERSION, chats, config, devices, engines, hf, lan, models, monitor, proc, runner, selftest, selfupdate, stats, voice
 from .paths import (DATA_DIR, IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, OV_DIR, ROOT, STATIC_DIR, ensure_dirs,
                     find_uv)
 
@@ -42,6 +42,10 @@ async def lifespan(app: FastAPI):  # noqa: ANN201
     proc.register_server()
     devices.detect_async()
     hf.downloads.restore()
+    try:
+        chats.load()  # gespeicherte Chats (für alle Geräte); unterbrochene Antworten markieren
+    except Exception:  # noqa: BLE001
+        log.exception("Chats konnten nicht geladen werden")
     monitor.start()
     manager.start_watchdog()
     if voice.settings()["voice_autostart"] and voice.scan():
@@ -439,6 +443,11 @@ class ChatJob:
         self.done = True
         self.finished = time.time()
         self.changed.set()
+        if self.chat_id:  # fertige Antwort im gespeicherten Chat ablegen (für alle Geräte)
+            try:
+                chats.finish_job(self.chat_id, self.id, self.events)
+            except Exception:  # noqa: BLE001
+                log.exception("Antwort konnte nicht im Chat gespeichert werden")
 
 
 CHAT_JOBS: dict[str, ChatJob] = {}
@@ -799,6 +808,36 @@ async def files_extract(request: Request, name: str = Query("datei.txt")) -> dic
         return await asyncio.to_thread(extract.extract, name[:200], raw)
     except extract.ExtractError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+# ---- Chats (auf dem Server gespeichert, für alle Geräte gleich) ----
+@app.get("/api/chats")
+async def chats_list(since: int = 0, epoch: str = "") -> dict[str, Any]:
+    return await asyncio.to_thread(chats.changes, since, epoch)
+
+
+@app.put("/api/chats/{cid}")
+async def chats_put(cid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        return {"rev": await asyncio.to_thread(chats.put, cid, payload)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/api/chats/{cid}")
+async def chats_delete(cid: str) -> dict[str, Any]:
+    try:
+        return {"rev": await asyncio.to_thread(chats.delete, cid)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/chats/import")
+async def chats_import(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    items = payload.get("chats")
+    if not isinstance(items, list):
+        raise HTTPException(400, "chats fehlt")
+    return {"added": await asyncio.to_thread(chats.import_chats, items)}
 
 
 @app.get("/api/chat/jobs")

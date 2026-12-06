@@ -12,7 +12,8 @@
 
   const S = {
     status: null, models: [], availability: null, stopped: false, hubKind: "gguf",
-    gen: {}, downloads: [], prevDownloadStates: {}, chats: LS.get("chats", []), activeChat: LS.get("activeChat", null),
+    gen: {}, downloads: [], prevDownloadStates: {}, chats: [], activeChat: LS.get("activeChat", null),
+    chatRev: 0, chatEpoch: "", chatsLoaded: false, synced: {}, dirty: new Set(),
     generating: false, abort: null, attachment: null, attachments: [], recommended: [],
   };
 
@@ -936,12 +937,118 @@
   $("#clearDownloadsBtn").addEventListener("click", async () => { await api("/api/downloads/clear", { body: {} }); pollDownloads(); });
 
   // ------------------------------------------------------------------ Chat
-  function saveChats() { LS.set("chats", S.chats); LS.set("activeChat", S.activeChat); }
+  // ---- Chats werden auf dem Server gespeichert (data/chats) – alle Geräte sehen dieselben Chats.
+  // Geänderte Chats werden einzeln hochgeladen; alle paar Sekunden werden Änderungen anderer Geräte geholt.
+  // Läuft in einem Chat gerade eine Antwort, wird er erst danach gespeichert (die fertige Antwort
+  // schreibt der Server ohnehin selbst in den Chat).
+  const chatKey = (c) => JSON.stringify(c, (k, v) => (k === "rev" || k === "updated") ? undefined : v);
+  let flushTimer = null, saveWarned = false;
+  function saveChats(c) {
+    LS.set("activeChat", S.activeChat);
+    if (c) S.dirty.add(c.id); else S.chats.forEach(x => S.dirty.add(x.id));
+    clearTimeout(flushTimer); flushTimer = setTimeout(flushChats, 250);
+  }
+  async function putChat(c) {
+    const key = chatKey(c);
+    const r = await fetch(`/api/chats/${encodeURIComponent(c.id)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: key });
+    if (!r.ok) throw new Error("Fehler " + r.status);
+    c.rev = (await r.json()).rev;
+    S.synced[c.id] = key;
+  }
+  async function flushChats() {
+    if (S.stopped) return;
+    let failed = false;
+    for (const id of Array.from(S.dirty)) {
+      const c = S.chats.find(x => x.id === id);
+      if (!c) { S.dirty.delete(id); continue; }
+      if (S.gen[id]) continue;  // läuft gerade - später speichern
+      S.dirty.delete(id);
+      if (chatKey(c) === S.synced[id]) continue;
+      try { await putChat(c); saveWarned = false; } catch (e) { S.dirty.add(id); failed = true; }
+    }
+    if (failed) {
+      if (!saveWarned) { toast("Chat konnte nicht auf dem Laptop gespeichert werden – neuer Versuch läuft …", "error"); saveWarned = true; }
+      clearTimeout(flushTimer); flushTimer = setTimeout(flushChats, 3000);
+    }
+  }
+  async function deleteChatRemote(id) {
+    S.dirty.delete(id); delete S.synced[id];
+    try { await fetch(`/api/chats/${encodeURIComponent(id)}`, { method: "DELETE" }); } catch { toast("Löschen auf dem Laptop fehlgeschlagen.", "error"); }
+  }
+  // Änderungen der anderen Geräte holen
+  let chatPolling = false;
+  async function pollChats() {
+    if (chatPolling || S.stopped) return;
+    chatPolling = true;
+    try {
+      const r = await fetch(`/api/chats?since=${S.chatRev}&epoch=${encodeURIComponent(S.chatEpoch)}`);
+      if (!r.ok) return;
+      const d = await r.json();
+      if (!S.chatsLoaded) await migrateLocalChats(d);
+      applyChatChanges(d);
+    } catch { /* Server kurz weg - beim nächsten Mal */ }
+    finally { chatPolling = false; }
+  }
+  // Einmalig: Chats, die bisher nur in diesem Browser gespeichert waren, auf den Laptop übernehmen
+  async function migrateLocalChats(d) {
+    if (LS.get("chatsMigrated", false)) return;
+    const local = LS.get("chats", []);
+    if (Array.isArray(local) && local.length) {
+      const r = await fetch("/api/chats/import", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chats: local }) });
+      if (!r.ok) throw new Error("Import fehlgeschlagen");
+      const res = await r.json();
+      if (res.added) {
+        toast(`${res.added} Chat(s) aus diesem Browser auf dem Laptop gespeichert – sie sind jetzt auf allen Geräten sichtbar.`, "ok");
+        const r2 = await fetch(`/api/chats?since=0`);  // inkl. der übernommenen Chats
+        if (r2.ok) Object.assign(d, await r2.json());
+      }
+    }
+    LS.set("chatsMigrated", true);
+    try { localStorage.removeItem("localai.chats"); } catch { /* */ }
+  }
+  function applyChatChanges(d) {
+    const active = currentChat(), activeKey = active ? chatKey(active) : null;
+    let listChanged = !S.chatsLoaded;
+    if (d.full) {
+      const ids = new Set(d.chats.map(c => c.id));
+      const before = S.chats.length;
+      // lokal neu angelegt und noch nicht hochgeladen -> behalten
+      S.chats = S.chats.filter(c => ids.has(c.id) || S.gen[c.id] || (S.dirty.has(c.id) && S.synced[c.id] === undefined));
+      if (S.chats.length !== before) listChanged = true;
+    }
+    for (const sc of d.chats) {
+      const i = S.chats.findIndex(c => c.id === sc.id);
+      const lc = i >= 0 ? S.chats[i] : null;
+      if (S.gen[sc.id]) continue;  // Antwort läuft hier gerade
+      if (lc && S.dirty.has(sc.id) && chatKey(lc) !== S.synced[sc.id]) continue;  // eigene Änderung wird gleich gespeichert
+      const key = chatKey(sc);
+      S.synced[sc.id] = key;
+      if (lc && chatKey(lc) === key) { lc.rev = sc.rev; continue; }
+      if (i >= 0) S.chats[i] = sc; else S.chats.push(sc);
+      listChanged = true;
+    }
+    for (const id of d.deleted || []) {
+      const i = S.chats.findIndex(c => c.id === id);
+      if (i < 0) continue;
+      if (S.gen[id]) { const g = S.gen[id]; g.userStopped = true; if (g.abort) g.abort.abort(); }
+      S.chats.splice(i, 1); delete S.synced[id]; S.dirty.delete(id);
+      listChanged = true;
+    }
+    S.chatRev = d.rev; S.chatEpoch = d.epoch;
+    if (listChanged) S.chats.sort((a, b) => (b.created || 0) - (a.created || 0));
+    if (S.activeChat && !S.chats.some(c => c.id === S.activeChat)) S.activeChat = S.chats[0] ? S.chats[0].id : null;
+    if (!S.activeChat && S.chats[0]) S.activeChat = S.chats[0].id;
+    S.chatsLoaded = true;
+    if (listChanged) renderChatList();
+    const now = currentChat();
+    if (listChanged && (now !== active || (now && chatKey(now) !== activeKey))) renderMessages();
+    followRunningJobs();
+  }
   const TOUCH = window.matchMedia("(pointer: coarse)").matches && !window.matchMedia("(pointer: fine)").matches;
   function currentChat() { return S.chats.find(c => c.id === S.activeChat) || null; }
   function newChat() {
     const c = { id: "c" + Date.now().toString(36), title: "Neuer Chat", created: Date.now(), messages: [] };
-    S.chats.unshift(c); S.activeChat = c.id; saveChats(); renderChatList(); renderMessages();
+    S.chats.unshift(c); S.activeChat = c.id; saveChats(c); renderChatList(); renderMessages();
     $("#input").focus();
     return c;
   }
@@ -952,6 +1059,7 @@
 
   function renderChatList() {
     const box = $("#chatList");
+    if (!S.chatsLoaded) { box.innerHTML = '<div class="muted small-text" style="padding:6px"><span class="spinner"></span> Chats werden geladen …</div>'; return; }
     box.innerHTML = S.chats.map(c => `
       <div class="chat-item ${c.id === S.activeChat ? "active" : ""}" data-id="${c.id}">
         <span class="t" title="${esc(c.title)}">${S.gen[c.id] ? '<span class="spinner" title="Antwort läuft"></span> ' : ""}${esc(c.title)}</span>
@@ -962,7 +1070,7 @@
       const c = S.chats.find(x => x.id === id);
       if (act === "ren") {
         const t = window.prompt("Neuer Name für den Chat:", c.title);
-        if (t && t.trim()) { c.title = t.trim().slice(0, 80); saveChats(); renderChatList(); renderMessages(); }
+        if (t && t.trim()) { c.title = t.trim().slice(0, 80); saveChats(c); renderChatList(); renderMessages(); }
         return;
       }
       if (act === "del") {
@@ -971,11 +1079,12 @@
         const imgs = c.messages.filter(m => m.image_url || m.video_url).map(m => m.image_url || m.video_url);
         if (imgs.length) api("/api/images/delete", { body: { names: imgs } }).catch(() => {});
         S.chats = S.chats.filter(x => x.id !== id);
+        deleteChatRemote(id);
         if (S.activeChat === id) S.activeChat = S.chats[0] ? S.chats[0].id : null;
-        saveChats(); renderChatList(); renderMessages();
+        LS.set("activeChat", S.activeChat); renderChatList(); renderMessages();
         return;
       }
-      S.activeChat = id; saveChats(); renderChatList(); renderMessages(); closeChatList();
+      S.activeChat = id; LS.set("activeChat", id); renderChatList(); renderMessages(); closeChatList();
     }));
   }
 
@@ -1099,7 +1208,7 @@
   }
   function chooseChatModel(id) {
     LS.set("chatModel", id);
-    const c = currentChat(); if (c) { c.model_id = id; saveChats(); }
+    const c = currentChat(); if (c) { c.model_id = id; saveChats(c); }
   }
   // Favorit direkt aus dem Chat laden - mit den Einstellungen der Modellkarte (Gerät, Kontext, SSD-Modus)
   async function quickLoad(m) {
@@ -1390,7 +1499,7 @@
       else apiMsgs.push({ role: m.role, content: m.content });
     }
     c.messages.push(asst);
-    saveChats(); renderChatList(); renderMessages();
+    LS.set("activeChat", S.activeChat); putChat(c).catch(() => saveChats(c)); renderChatList(); renderMessages();
     const body = JSON.stringify({ job_id: jobId, chat_id: c.id, model_id: e.model_id, messages: apiMsgs, temperature: chatSettings.temperature, max_tokens: chatSettings.max_tokens, thinking: chatSettings.thinking || "auto" });
     await followJob(c, asst, (signal) => fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body }));
   }
@@ -1407,7 +1516,7 @@
     const jobId = "j" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
     const asst = { role: "assistant", kind: "image", video: vid, content: "", reasoning: "", prompt: text, model: `${e.model_name} · ${e.device}`, job: jobId };
     c.messages.push(asst);
-    saveChats(); renderChatList(); renderMessages();
+    LS.set("activeChat", S.activeChat); putChat(c).catch(() => saveChats(c)); renderChatList(); renderMessages();
     const body = JSON.stringify({ job_id: jobId, chat_id: c.id, model_id: e.model_id, prompt: text, image: attach || undefined, image_opts: opts });
     await followJob(c, asst, (signal) => fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body }));
   }
@@ -1415,10 +1524,10 @@
   // Liest eine Antwort aus dem Server. Die Antwort wird im Server erzeugt – unabhängig vom Browser.
   // Bricht die Verbindung ab (WLAN, Server kurz weg) oder wird die Seite neu geladen, hängt sich
   // die Seite wieder an und holt die verpassten Teile nach (?from=Anzahl bereits erhaltener Teile).
-  async function followJob(c, asst, firstRequest) {
+  async function followJob(c, asst, firstRequest, follower) {
     const box = $("#messages");
-    let lastRender = 0, lastSave = 0, received = 0, finished = false, warned = false, tries = 0;
-    const g = S.gen[c.id] = { job: asst.job || null, abort: null, userStopped: false };
+    let lastRender = 0, received = 0, finished = false, warned = false, tries = 0;
+    const g = S.gen[c.id] = { job: asst.job || null, abort: null, userStopped: false, follower: !!follower };
     updateComposer(); renderChatList();
 
     const apply = (ev) => {
@@ -1440,7 +1549,6 @@
       const now = performance.now();
       if (!final && now - lastRender < 60) return;
       lastRender = now;
-      if (now - lastSave > 1500 || final) { lastSave = now; saveChats(); }  // Zwischenstand sichern
       if (currentChat() !== c) return;
       const idx = c.messages.indexOf(asst);
       const node = idx >= 0 ? box.children[idx] : null;
@@ -1496,16 +1604,18 @@
     }
     delete asst.job;
     if (S.gen[c.id] === g) delete S.gen[c.id];
-    saveChats(); redraw(true);
+    // Mitlesendes Gerät: nicht selbst speichern – der Server hat die fertige Antwort schon im Chat
+    if (follower && !asst.interrupted) S.synced[c.id] = chatKey(c); else saveChats(c);
+    redraw(true);
     updateComposer(); renderChatList();
-    if (currentChat() !== c && !asst.error) toast(`Antwort fertig im Chat „${c.title}“.`, "ok");
+    if (currentChat() !== c && !asst.error && !follower) toast(`Antwort fertig im Chat „${c.title}“.`, "ok");
   }
 
-  // Nach Neuladen der Seite: laufende/fertige Antworten wieder anhängen
-  async function resumePendingJobs() {
+  // Laufende Antworten (nach Neuladen der Seite oder von einem anderen Gerät gestartet) live mitlesen
+  function followRunningJobs() {
     for (const c of S.chats) {
       const asst = c.messages[c.messages.length - 1];
-      if (!asst || asst.role !== "assistant" || !asst.job) continue;
+      if (!asst || asst.role !== "assistant" || !asst.job || S.gen[c.id]) continue;
       // alles ab Beginn neu abholen (der Server hat die komplette Antwort) - alle Chats gleichzeitig
       const backup = { content: asst.content, reasoning: asst.reasoning };
       asst.content = ""; asst.reasoning = "";
@@ -1514,8 +1624,8 @@
         const r = await fetch(`/api/chat/jobs/${encodeURIComponent(asst.job)}/stream?from=0`, { signal });
         gotAny = r.ok;
         return r;
-      }).then(() => {
-        if (!gotAny && !asst.content) { asst.content = backup.content; asst.reasoning = backup.reasoning; saveChats(); renderMessages(); }
+      }, true).then(() => {
+        if (!gotAny && !asst.content) { asst.content = backup.content; asst.reasoning = backup.reasoning; saveChats(c); renderMessages(); }
       });
     }
   }
@@ -1764,7 +1874,7 @@
     if (!d.local) {
       box.innerHTML = `<p class="muted small-text">Dieses Gerät ist freigegeben und greift über das Heimnetz auf LocalAI zu.
         Freigaben können nur direkt am Laptop geändert werden.</p>
-        <p class="muted small-text">Hinweis: Die Chats werden pro Gerät im Browser gespeichert – am Handy siehst du deine eigenen Chats, nicht die vom Laptop.
+        <p class="muted small-text">Die Chats sind auf allen Geräten dieselben (gespeichert auf dem Laptop) – du kannst am Handy weiterschreiben, wo du am Laptop aufgehört hast.
         Das Mikrofon im Chat funktioniert am Handy nicht (Browser erlauben es nur über HTTPS) – nimm einfach das Mikrofon der Handy-Tastatur.</p>`;
       return;
     }
@@ -1818,7 +1928,7 @@
           <li>Ändert sich die Adresse doch einmal, erscheint das Handy wieder unter „Anfragen“ – einfach erneut freigeben.</li>
           <li>Sicherheit: Eine MAC-Adresse kann man fälschen. Die Freigabe schützt im eigenen Heimnetz, nicht in fremden oder öffentlichen WLANs –
             dort den Zugriff im Heimnetz besser ausschalten.</li>
-          <li>Am Handy: Chats werden pro Gerät gespeichert. Das Mikrofon im Chat geht dort nicht (nur über HTTPS) – die Diktierfunktion der Handy-Tastatur funktioniert.</li>
+          <li>Die Chats sind auf allen Geräten dieselben (auf dem Laptop gespeichert). Das Mikrofon im Chat geht dort nicht (nur über HTTPS) – die Diktierfunktion der Handy-Tastatur funktioniert.</li>
         </ul></details>`;
     const openDet = $$("details[open]", box).map(x => x.className);
     box.innerHTML = h;
@@ -2002,7 +2112,10 @@
   showTab();
   if ((location.hash || "#chat") !== "#models") loadModels();  // Favoriten für die Modellwahl im Chat
   pollStatus();
-  resumePendingJobs();
+  renderChatList();
+  pollChats();
+  setInterval(() => { if (!document.hidden) pollChats(); }, 2500);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) pollChats(); });  // Handy entsperrt
   setInterval(pollStatus, 1500);
   setTimeout(askUpdateOnStart, 1500);
   setInterval(() => { if (S.tab === "settings" && $("#logAuto").checked && !S.stopped) loadLogs(); }, 2000);

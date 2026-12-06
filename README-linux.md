@@ -127,8 +127,11 @@ Oben gibt es vier Bereiche: **Chat** (Startseite), **Meine Modelle**, **Modelle 
   Antwort nachdenkt – *Automatisch* (wie das Modell es will), *Aus* (direkt antworten, viel schneller),
   *Wenig* / *Mittel* / *Viel* (Nachdenken auf ca. 500 / 2 000 / 8 000 Tokens begrenzt, danach wird
   geantwortet) oder *Maximal*. Kennt ein Modell eigene Stufen (gpt-oss: low/medium/high), werden diese
-  verwendet. Das Nachdenken erscheint eingeklappt als „Gedankengang“. Chats werden im Browser
-  gespeichert (localStorage).
+  verwendet. Das Nachdenken erscheint eingeklappt als „Gedankengang“. Chats werden auf dem Laptop
+  gespeichert (`data/chats/`, bleibt bei Updates erhalten) – auf allen Geräten (Laptop, Handy, Tablet) siehst du dieselben Chats, und
+  Änderungen erscheinen nach wenigen Sekunden überall. Läuft auf einem Gerät gerade eine Antwort, kann
+  man ihr auf den anderen live zuschauen. Die fertige Antwort wird auch dann gespeichert, wenn der
+  Browser, der sie gestartet hat, schon zu ist (z. B. Handy gesperrt).
 * **Einstellungen & System**: Hardware, „Engines aktualisieren“, LocalAI-Version, HF-Token, 🎤 Spracheingabe,
   Diagnose, Live-Log.
 * **Updates**: LocalAI sucht bei jedem Start nach einer neuen Version und fragt dich – siehe „LocalAI aktualisieren“ unten.
@@ -267,8 +270,8 @@ Gut zu wissen:
   MAC-Adresse. Die bleibt im gleichen WLAN normalerweise gleich – die Freigabe hält also. Ändert sie
   sich doch (z. B. „Private WLAN-Adresse: Rotierend“ oder WLAN „vergessen“), einfach neu freigeben.
   Am iPhone: *Einstellungen → WLAN → (i) beim Netz → Private WLAN-Adresse* auf „Fest“ stellen.
-* **Chats** werden pro Gerät im Browser gespeichert – am Handy siehst du deine Handy-Chats, nicht
-  die vom Laptop. Die geladenen Modelle sind aber dieselben.
+* **Chats** sind auf allen Geräten dieselben (gespeichert auf dem Laptop): Am Handy kannst du dort
+  weiterschreiben, wo du am Laptop aufgehört hast – und umgekehrt.
 * **Mikrofon**: Das 🎤 im Chat geht am Handy nicht (Browser erlauben das Mikrofon nur über HTTPS).
   Stattdessen die Diktierfunktion der Handy-Tastatur verwenden.
 * **Sicherheit**: Die Verbindung im Heimnetz ist nicht verschlüsselt (http), und MAC-Adressen lassen
@@ -408,6 +411,7 @@ localai/
   data/config.json      Einstellungen (HF-Token, RAM-Reserve, Favoriten, Notizen, Spracheingabe)
   data/pids.json        laufende Prozesse (zum Aufräumen nach Abstürzen)
   data/downloads.json   Download-Warteschlange (unterbrochene Downloads laufen weiter)
+  data/chats/         alle Chats (eine Datei pro Chat, für alle Geräte gleich)
   data/stats.json       gemessene Tokens/s und Ladezeiten pro Modell und Gerät
   data/installed.json   installierte LocalAI-Version (für die Update-Prüfung)
   data/images/          im Chat erzeugte Bilder
@@ -464,10 +468,19 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   Webserver keine OpenVINO-DLLs und das Update kann sie ersetzen); Vulkan-GPU über
   `llama-server --list-devices`.
 * **Antworten im Hintergrund**: `/api/chat` startet die Erzeugung als Hintergrund-Aufgabe im Server
-  (`ChatJob`), die Browser-Verbindung schaut nur zu. Jede Antwort hat eine ID (im Chat im Browser
-  gespeichert); nach Neuladen/Abbruch holt die Seite über `/api/chat/jobs/<id>/stream?from=N` die
-  verpassten Teile nach. Fertige Antworten hält der Server 30 Minuten bereit; der Zwischenstand wird
-  zusätzlich alle 1,5 s im Browser gespeichert.
+  (`ChatJob`), die Browser-Verbindung schaut nur zu. Jede Antwort hat eine ID (im Chat
+  gespeichert); nach Neuladen/Abbruch – oder auf einem anderen Gerät – holt die Seite über
+  `/api/chat/jobs/<id>/stream?from=N` die Teile nach. Fertige Antworten hält der Server 30 Minuten
+  bereit und schreibt sie selbst in den gespeicherten Chat.
+* **Chats auf dem Server** (`app/chats.py`): eine JSON-Datei pro Chat in `data/chats/`, jede Änderung
+  bekommt eine fortlaufende Revisionsnummer. Die Browser holen alle 2,5 s (und beim Entsperren des
+  Handys) nur die Änderungen seit ihrer letzten Nummer (`GET /api/chats?since=N`) und speichern
+  geänderte Chats einzeln (`PUT /api/chats/<id>`, `DELETE` zum Löschen; gelöschte Chats werden
+  gemerkt, damit sie nicht von einem anderen Gerät zurückkommen). Bei gleichzeitiger Änderung gewinnt
+  die zuletzt gespeicherte Fassung. Chats, die früher nur im Browser (localStorage) lagen, werden
+  beim ersten Öffnen einmalig übernommen (`POST /api/chats/import`). Unterbrochene Antworten (Neustart
+  während einer Antwort) werden beim Start als abgebrochen markiert. Pro Gerät bleibt nur, welcher
+  Chat gerade offen ist.
 * **Self-Update** (`app/selfupdate.py`): Prüfung einmal bei jedem Programmstart im Hintergrund (nur prüfen);
   die Weboberfläche fragt einmal pro Start (Kennung `boot`), installiert wird nur nach Zustimmung. Neueste
   Version über die GitHub-API (`commits/main`, Ersatz:
