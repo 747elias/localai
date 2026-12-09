@@ -77,16 +77,20 @@
 
   function confirmBox(msg) { return window.confirm(msg); }
 
-  // ------------------------------------------------------------------ Tabs
+  // ------------------------------------------------------------------ Tabs / Navigation
+  const TABS = { chat: "Chat", models: "Meine Modelle", hub: "Modelle finden", settings: "Einstellungen" };
   function showTab() {
     let tab = (location.hash || "#chat").slice(1);
-    if (!["models", "hub", "chat", "settings"].includes(tab)) tab = "chat";
+    if (!TABS[tab]) tab = "chat";
     $$(".tab").forEach(t => t.classList.toggle("hidden", t.id !== "tab-" + tab));
-    $$("#tabs a").forEach(a => a.classList.toggle("active", a.dataset.tab === tab));
+    $$("#tabs a").forEach(a => a.classList.toggle("active", a.dataset.tab === tab || a.dataset.also === tab));
+    $("#pageTitle").textContent = TABS[tab];
+    document.title = TABS[tab] + " – LocalAI";
     if (tab === "models") loadModels();
     if (tab === "hub") { if (!S.recommendedLoaded) loadRecommended(); if (!S.searchedOnce) doSearch(); }
-    if (tab === "settings") { loadSystem(); loadSettings(); loadLan(); loadLogs(); loadVoice(); if (S.selfupdate) renderVersion(S.selfupdate); else checkUpdate(false); }
-    if (tab === "chat") { updateThinkHint(); renderChatList(); renderMessages(); setTimeout(() => $("#input").focus(), 50); }
+    if (tab === "settings") { loadSystem(); loadSettings(); loadLan(); loadLogs(); loadVoice(); renderLook(); if (S.selfupdate) renderVersion(S.selfupdate); else checkUpdate(false); }
+    if (tab === "chat") { updateThinkHint(); renderChatList(); renderMessages(); if (!TOUCH) setTimeout(() => $("#input").focus(), 50); }
+    if (S.tab !== tab) { $("main").scrollTop = 0; if (tab === "settings") setTimeout(() => $("main").dispatchEvent(new Event("scroll")), 0); }
     S.tab = tab;
   }
   window.addEventListener("hashchange", showTab);
@@ -1063,10 +1067,10 @@
     box.innerHTML = S.chats.map(c => `
       <div class="chat-item ${c.id === S.activeChat ? "active" : ""}" data-id="${c.id}">
         <span class="t" title="${esc(c.title)}">${S.gen[c.id] ? '<span class="spinner" title="Antwort läuft"></span> ' : ""}${esc(c.title)}</span>
-        <button data-act="ren" title="Umbenennen">✎</button><button data-act="del" title="Löschen">🗑</button>
+        <button data-act="ren" title="Umbenennen">${ic("pencil", "sm")}</button><button data-act="del" title="Löschen">${ic("trash-2", "sm")}</button>
       </div>`).join("") || '<div class="muted small-text" style="padding:6px">Noch keine Chats.</div>';
     $$(".chat-item", box).forEach(el => el.addEventListener("click", (ev) => {
-      const id = el.dataset.id, act = ev.target.dataset && ev.target.dataset.act;
+      const id = el.dataset.id, btn = ev.target.closest("button[data-act]"), act = btn && btn.dataset.act;
       const c = S.chats.find(x => x.id === id);
       if (act === "ren") {
         const t = window.prompt("Neuer Name für den Chat:", c.title);
@@ -1171,7 +1175,7 @@
     $("#chatTitle").textContent = c ? c.title : "Chat";
     const box = $("#messages");
     if (!c || !c.messages.length) {
-      box.innerHTML = `<div class="empty"><h3>Worüber möchtest du sprechen?</h3><p>Lade ein Modell unter „Meine Modelle“ und schreibe unten eine Nachricht.</p></div>`;
+      box.innerHTML = `<div class="empty">${ic("sparkles", "hero")}<h3>Worüber möchtest du sprechen?</h3><p>Lade ein Modell unter „Meine Modelle“ und schreibe unten eine Nachricht.</p></div>`;
     } else box.innerHTML = c.messages.map(m => msgHtml(m, false)).join("");
     box.scrollTop = box.scrollHeight;
     updateChatAvailability();
@@ -1719,7 +1723,7 @@
     const b = $("#micBtn");
     b.classList.toggle("rec", MIC.rec); b.classList.toggle("busy", MIC.busy);
     b.title = MIC.rec ? "Aufnahme läuft – klicken zum Beenden" : MIC.busy ? "Wird erkannt …" : "Spracheingabe: klicken, sprechen, nochmals klicken (lokale Spracherkennung)";
-    b.innerHTML = MIC.busy ? '<span class="spinner"></span>' : MIC.rec ? "&#9632;" : "&#127908;";
+    b.innerHTML = MIC.busy ? '<span class="spinner"></span>' : MIC.rec ? ic("square") : ic("mic");
   }
   async function micStart() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -2108,7 +2112,53 @@
     }
   }
 
+  // ------------------------------------------------------------------ Darstellung (Design, Schriftgrösse)
+  const darkQuery = window.matchMedia("(prefers-color-scheme: light)");
+  function applyLook() {
+    const pref = LS.get("theme", "auto");
+    const theme = pref === "auto" ? (darkQuery.matches ? "light" : "dark") : pref;
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.setProperty("--fs", (LS.get("fontSize", 14) || 14) + "px");
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.content = theme === "light" ? "#f4f5f8" : "#0c0e13";
+    const tb = $("#themeBtn");
+    if (tb) $("use", tb).setAttribute("href", theme === "light" ? "#i-sun" : "#i-moon");
+    renderLook();
+  }
+  function renderLook() {
+    const pref = LS.get("theme", "auto"), fs = String(LS.get("fontSize", 14));
+    $$("#themeSeg button").forEach(b => b.classList.toggle("active", b.dataset.theme === pref));
+    $$("#fontSeg button").forEach(b => b.classList.toggle("active", b.dataset.fs === fs));
+  }
+  darkQuery.addEventListener("change", () => { if (LS.get("theme", "auto") === "auto") applyLook(); });
+  $("#themeBtn").addEventListener("click", () => {
+    LS.set("theme", document.documentElement.dataset.theme === "light" ? "dark" : "light"); applyLook();
+  });
+  $$("#themeSeg button").forEach(b => b.addEventListener("click", () => { LS.set("theme", b.dataset.theme); applyLook(); }));
+  $$("#fontSeg button").forEach(b => b.addEventListener("click", () => { LS.set("fontSize", Number(b.dataset.fs)); applyLook(); }));
+  window.addEventListener("storage", (e) => { if (e.key === "localai.theme" || e.key === "localai.fontSize") applyLook(); });
+
+  // Einstellungen: Abschnitts-Navigation links (springt zum Abschnitt, markiert den sichtbaren)
+  $$("#settingsNav a").forEach(a => a.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    const el = document.getElementById(a.dataset.sec);
+    const m = $("main");
+    if (el) m.scrollTo({ top: el.getBoundingClientRect().top - m.getBoundingClientRect().top + m.scrollTop - 12, behavior: "smooth" });
+  }));
+  $("main").addEventListener("scroll", () => {
+    if (S.tab !== "settings") return;
+    const top = $("main").getBoundingClientRect().top + 80;
+    let cur = null;
+    $$("#settingsNav a").forEach(a => { const el = document.getElementById(a.dataset.sec); if (el && el.getBoundingClientRect().top <= top) cur = a; });
+    if (!cur) cur = $("#settingsNav a");
+    $$("#settingsNav a").forEach(a => a.classList.toggle("active", a === cur));
+  }, { passive: true });
+
+  // "Zum Startbildschirm hinzufügen" (PWA): Service Worker nur in sicherer Umgebung (localhost oder HTTPS)
+  if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("/sw.js").catch(() => {});
+
   // ------------------------------------------------------------------ Start
+  applyLook();
   showTab();
   if ((location.hash || "#chat") !== "#models") loadModels();  // Favoriten für die Modellwahl im Chat
   pollStatus();
