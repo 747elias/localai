@@ -132,7 +132,7 @@ class Engine:
                 "ctx": None, "ngl": None, "port": None, "pid": None, "error": None, "error_detail": None,
                 "started_at": None, "ready_at": None, "vision": False, "engine": None, "ssd": None,
                 "progress": None, "stage": "", "eta": None, "eta_note": "", "reasoning": None,
-                "size": 0, "stopped_by_watchdog": False, "kind": "chat", "image": None}
+                "size": 0, "stopped_by_watchdog": False, "kind": "chat", "image": None, "supports_tools": False}
 
     # ------------------------------------------------------------------ public
     def status(self) -> dict[str, Any]:
@@ -481,6 +481,7 @@ class Engine:
             d = {}
         tpl = str(d.get("chat_template") or "")
         caps = d.get("chat_template_caps") or {}
+        supports_tools = bool(caps.get("supports_tools") or "tools" in tpl.lower())
         levels = [x for x in (caps.get("reasoning_effort_levels") or []) if x not in ("none", "off")]
         low = tpl.lower()
         if not levels and "reasoning_effort" in low:
@@ -492,6 +493,7 @@ class Engine:
             if gen == self._gen:
                 self.state["reasoning"] = {"thinks": thinks, "levels": levels, "toggle": toggle,
                                            "budget": self.state.get("format") == "gguf" or toggle}
+                self.state["supports_tools"] = supports_tools
 
     def _engine_file_pages(self) -> int:
         """Windows: eingeblendete Modelldatei-Seiten der Engine (vom System jederzeit freigebbar,

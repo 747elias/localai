@@ -36,7 +36,7 @@ import uuid
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 
@@ -699,19 +699,53 @@ def _ddg_html(page: str) -> list[dict[str, str]]:
     return out
 
 
+def _fallback_search(page: str) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"<a\b[^>]*href=['\"]([^'\"]+)['\"][^>]*>(.*?)</a>", page, re.S | re.I):
+        url = html.unescape(m.group(1))
+        if url.startswith("/url?"):
+            url = parse_qs(urlparse(url).query).get("q", [""])[0]
+        title = _strip_tags(m.group(2))
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or \
+                parsed.hostname.endswith(("google.com", "google.ch", "gstatic.com")) or \
+                url in seen or len(title) < 3:
+            continue
+        seen.add(url)
+        out.append({"url": url, "title": title, "snippet": ""})
+    return out
+
+
 async def search_web(query: str, n: int = 5) -> list[dict[str, str]]:
     results: list[dict[str, str]] = []
     errors: list[str] = []
-    async with httpx.AsyncClient(timeout=httpx.Timeout(15, connect=8), follow_redirects=True,
+    async with httpx.AsyncClient(timeout=httpx.Timeout(15, connect=8), follow_redirects=True, trust_env=False,
                                  headers={"User-Agent": UA, "Accept-Language": "de-CH,de;q=0.9"}) as c:
-        for url, parse in (("https://lite.duckduckgo.com/lite/", _ddg_lite), ("https://html.duckduckgo.com/html/", _ddg_html)):
+        for url, parse in (("https://lite.duckduckgo.com/lite/", _ddg_lite),
+                           ("https://html.duckduckgo.com/html/", _ddg_html)):
+            for attempt in range(3):
+                try:
+                    r = await c.post(url, data={"q": query, "kl": "ch-de"})
+                    if r.status_code == 200:
+                        results = parse(r.text)
+                        if results:
+                            break
+                    errors.append(f"{urlparse(url).hostname}: HTTP {r.status_code}")
+                except httpx.HTTPError as exc:
+                    errors.append(f"{urlparse(url).hostname}: {type(exc).__name__}")
+                if attempt < 2:
+                    await asyncio.sleep(0.25 * (attempt + 1))
+            if results:
+                break
+        if not results:
+            url = "https://www.google.com/search"
             try:
-                r = await c.post(url, data={"q": query, "kl": "ch-de"})
+                r = await c.get(url, params={"q": query, "udm": "14", "hl": "de"})
                 if r.status_code == 200:
-                    results = parse(r.text)
-                    if results:
-                        break
-                errors.append(f"{urlparse(url).hostname}: HTTP {r.status_code}")
+                    results = _fallback_search(r.text)
+                else:
+                    errors.append(f"{urlparse(url).hostname}: HTTP {r.status_code}")
             except httpx.HTTPError as exc:
                 errors.append(f"{urlparse(url).hostname}: {type(exc).__name__}")
     clean: list[dict[str, str]] = []

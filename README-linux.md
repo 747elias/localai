@@ -134,6 +134,14 @@ Oben gibt es vier Bereiche: **Chat** (Startseite), **Meine Modelle**, **Modelle 
   Browser, der sie gestartet hat, schon zu ist (z. B. Handy gesperrt).
 * **Einstellungen & System**: Hardware, „Engines aktualisieren“, LocalAI-Version, HF-Token, 🎤 Spracheingabe,
   Diagnose, Live-Log.
+* **Werkzeuge im Chat**: Mit dem Schraubenschlüssel im Eingabefeld pro Chat Rechner/Datum/Einheiten und
+  das Erstellen von Dateien verwenden. Python und Websuche sind standardmässig aus und werden dort bei
+  Bedarf eingeschaltet; bei aktiver Websuche ist der Chip **Internet an** sichtbar und die Suchanfrage
+  geht an eine öffentliche Suchmaschine. Python läuft lokal in einem eigenen Prozess mit Zeitlimit.
+  Dokumente durchsuchen nutzt die ausgewählten Wissenssammlungen. Gedächtnis wird automatisch verwendet,
+  wenn es unter *Einstellungen → Gedächtnis* eingeschaltet ist. Werkzeuge erscheinen nur bei Chatmodellen,
+  deren Vorlage Werkzeugaufrufe unterstützt. Erstellte Dateien lassen sich direkt im Chat herunterladen;
+  Bilder werden als Vorschau angezeigt, Web-Quellenverweise [n] öffnen die Quelle.
 * **Updates**: LocalAI sucht bei jedem Start nach einer neuen Version und fragt dich – siehe „LocalAI aktualisieren“ unten.
 * **Alles stoppen** (roter Button): beendet Modelle, Downloads und den Webserver.
   Zum Neustarten wieder `start.sh` ausführen.
@@ -487,6 +495,7 @@ localai/
   data/installed.json   installierte LocalAI-Version (für die Update-Prüfung)
   data/images/          erzeugte und bearbeitete Bilder/Videos (Galerie, mit Einstellungen als .json daneben)
   data/knowledge/       Wissen: Sammlungen, Kopien der Dateien, gelesener Text, Suchindex
+  data/outputs/         im Chat erstellte Dateien zum Herunterladen
   models/tools/         kleine Zusatzmodelle (Hochskalieren, Gesichter, Freistellen, Texterkennung, Suchmodell)
   models/loras/, models/controlnet/   LoRAs und ControlNets für Bildmodelle
   tools/                uv und Python 3.12
@@ -531,7 +540,14 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   Ist eine `mmproj`-Datei vorhanden, kann sie optional mitgeladen werden (Bilder im Chat).
 * **OpenVINO GenAI**: eigener OpenAI-kompatibler Server `app/ov_server.py` (`/v1/chat/completions` inkl.
   Streaming, `/v1/models`) um `openvino_genai.LLMPipeline`. Chatverlauf wird als `ChatHistory` übergeben,
-  das Chat-Template des Modells wird automatisch angewendet.
+  das Chat-Template des Modells wird automatisch angewendet. Unterstützt das Modell Werkzeuge, reicht der
+  Server Tool-Definitionen und Tool-Nachrichten an `ChatHistory` weiter und gibt erkannte Tool-Aufrufe
+  zusätzlich zu `<tool_call>…</tool_call>` auch aus reinen JSON-Antworten an den Webserver zurück.
+* **Chat-Werkzeuge** (`app/tools.py`, `app/server.py`): bis zu sechs Chat-Runden mit Tool-Aufrufen,
+  Ergebnissen und Quellen; die letzte Runde läuft ohne Werkzeuge. Rechner, Datei-Erstellung und Gedächtnis
+  bleiben lokal; Python und Internet-Suche sind pro Chat optional. Websuche wiederholt vorübergehende
+  DuckDuckGo-Fehler und verwendet bei Ausfall eine Ausweichsuche. Ausgabedateien liegen unter
+  `data/outputs/` und werden über einen Download-Endpunkt ausgeliefert.
   * **NPU**: `MAX_PROMPT_LEN` und `MIN_RESPONSE_LEN` werden als Pipeline-Eigenschaften gesetzt
     (aus dem Quellcode von openvino.genai 2026.5 geprüft; Standardwerte dort 1024/128).
     LocalAI nutzt: `MIN_RESPONSE_LEN = Kontext/4`, `MAX_PROMPT_LEN = Kontext − MIN_RESPONSE_LEN`

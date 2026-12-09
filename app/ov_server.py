@@ -138,10 +138,10 @@ def _image_tensor(url: str) -> Any:
     return ov.Tensor(np.array(img, dtype=np.uint8)[None])
 
 
-def _vlm_messages(raw: list[dict[str, Any]]) -> tuple[list[dict[str, str]], list[Any]]:
+def _vlm_messages(raw: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[Any]]:
     """OpenAI-Nachrichten mit Bildern -> Text mit Bild-Markern (<ov_genai_image_N>, über den ganzen Chat
     durchnummeriert) + Liste der Bilder in derselben Reihenfolge."""
-    msgs: list[dict[str, str]] = []
+    msgs: list[dict[str, Any]] = []
     images: list[Any] = []
     for m in raw:
         c = m.get("content")
@@ -155,8 +155,202 @@ def _vlm_messages(raw: list[dict[str, Any]]) -> tuple[list[dict[str, str]], list
                         images.append(_image_tensor(url))
                         tags += f"<ov_genai_image_{len(images) - 1}>"
         text = _flatten(c)
-        msgs.append({"role": m.get("role", "user"), "content": (tags + "\n" + text) if tags else text})
+        item = {"role": m.get("role", "user"), "content": (tags + "\n" + text) if tags else text}
+        if item["role"] == "assistant" and isinstance(m.get("tool_calls"), list):
+            item.update(_chat_messages([m])[0])
+            item["content"] = (tags + "\n" + text) if tags else text
+        if item["role"] == "tool":
+            item.update({"tool_call_id": m.get("tool_call_id", ""), "name": m.get("name", "")})
+        msgs.append(item)
     return msgs, images
+
+
+def _chat_messages(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    messages = []
+    for msg in raw:
+        item: dict[str, Any] = {"role": msg.get("role", "user"), "content": _flatten(msg.get("content"))}
+        if item["role"] == "assistant" and isinstance(msg.get("tool_calls"), list):
+            item["tool_calls"] = []
+            for call in msg["tool_calls"]:
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                args = fn.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        pass
+                item["tool_calls"].append({"id": call.get("id", ""), "type": "function",
+                                           "function": {"name": fn.get("name", ""), "arguments": args}})
+        if item["role"] == "tool":
+            item["tool_call_id"] = msg.get("tool_call_id", "")
+            item["name"] = msg.get("name", "")
+        messages.append(item)
+    return messages
+
+
+def _parse_tool_call(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    fn = value.get("function") if isinstance(value.get("function"), dict) else value
+    name = fn.get("name") or fn.get("tool")
+    args = fn.get("arguments", fn.get("args", fn.get("parameters", {})))
+    if not isinstance(name, str) or not name:
+        return None
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return None
+    if not isinstance(args, dict):
+        return None
+    return {"id": str(value.get("id") or "call_" + uuid.uuid4().hex[:16]), "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+def _parse_tool_output(text: str) -> list[dict[str, Any]]:
+    raw = text.strip()
+    if raw.startswith("[TOOL_CALLS]"):
+        raw = raw[len("[TOOL_CALLS]"):].strip()
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    if isinstance(data, dict) and isinstance(data.get("tool_calls"), list):
+        values = data["tool_calls"]
+    elif isinstance(data, list):
+        values = data
+    else:
+        values = [data]
+    return [call for value in values if (call := _parse_tool_call(value))]
+
+
+class _ToolOutputParser:
+    """Hält Tool-Markierungen zurück und reicht normalen Text inkrementell weiter."""
+
+    OPEN = "<tool_call>"
+    CLOSE = "</tool_call>"
+    THINK_OPEN = "<think>"
+    THINK_CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self.pending = ""
+        self.visible = ""
+        self.capture: str | None = None
+        self.in_think = False
+        self.probe = ""
+        self.raw_mode: bool | None = None
+
+    @staticmethod
+    def _partial_suffix(text: str, tokens: tuple[str, ...]) -> int:
+        return max((n for token in tokens for n in range(1, min(len(token), len(text)) + 1)
+                    if text.endswith(token[:n])), default=0)
+
+    def _process(self, text: str) -> tuple[list[str], list[dict[str, Any]]]:
+        self.pending += text
+        chunks: list[str] = []
+        calls: list[dict[str, Any]] = []
+        while self.pending:
+            if self.capture is not None:
+                end = self.pending.find(self.CLOSE)
+                if end < 0:
+                    keep = self._partial_suffix(self.pending, (self.CLOSE,))
+                    self.capture += self.pending[:-keep] if keep else self.pending
+                    self.pending = self.pending[-keep:] if keep else ""
+                    break
+                self.capture += self.pending[:end]
+                parsed = _parse_tool_output(self.capture)
+                if parsed:
+                    calls.extend(parsed)
+                else:
+                    literal = self.OPEN + self.capture + self.CLOSE
+                    chunks.append(literal)
+                    self.visible += literal
+                self.capture = None
+                self.pending = self.pending[end + len(self.CLOSE):]
+                continue
+            if self.in_think:
+                end = self.pending.find(self.THINK_CLOSE)
+                if end >= 0:
+                    piece = self.pending[:end + len(self.THINK_CLOSE)]
+                    chunks.append(piece)
+                    self.visible += piece
+                    self.pending = self.pending[end + len(self.THINK_CLOSE):]
+                    self.in_think = False
+                else:
+                    keep = self._partial_suffix(self.pending, (self.THINK_CLOSE,))
+                    piece, self.pending = self.pending[:-keep] if keep else self.pending, \
+                        self.pending[-keep:] if keep else ""
+                    if piece:
+                        chunks.append(piece)
+                        self.visible += piece
+                    break
+                continue
+            positions = [(self.pending.find(token), token) for token in (self.THINK_OPEN, self.OPEN)]
+            positions = [(pos, token) for pos, token in positions if pos >= 0]
+            if positions:
+                pos, token = min(positions)
+                piece = self.pending[:pos]
+                if piece:
+                    chunks.append(piece)
+                    self.visible += piece
+                self.pending = self.pending[pos + len(token):]
+                if token == self.THINK_OPEN:
+                    chunks.append(token)
+                    self.visible += token
+                    self.in_think = True
+                else:
+                    self.capture = ""
+                continue
+            keep = self._partial_suffix(self.pending, (self.THINK_OPEN, self.OPEN))
+            piece, self.pending = self.pending[:-keep] if keep else self.pending, \
+                self.pending[-keep:] if keep else ""
+            if piece:
+                chunks.append(piece)
+                self.visible += piece
+            break
+        return chunks, calls
+
+    def feed(self, text: str) -> tuple[list[str], list[dict[str, Any]]]:
+        if self.raw_mode is True:
+            self.probe += text
+            return [], []
+        if self.raw_mode is None:
+            self.probe += text
+            stripped = self.probe.lstrip()
+            marker = "[TOOL_CALLS]"
+            if stripped.startswith("{") or stripped.startswith(marker):
+                self.raw_mode = True
+                return [], []
+            if marker.startswith(stripped) or not stripped:
+                return [], []
+            self.raw_mode = False
+            text, self.probe = self.probe, ""
+        return self._process(text)
+
+    def finish(self) -> tuple[list[str], list[dict[str, Any]]]:
+        if self.raw_mode is True:
+            parsed = _parse_tool_output(self.probe)
+            if parsed:
+                return [], parsed
+            self.raw_mode = False
+            self.pending = self.probe
+            self.probe = ""
+        elif self.raw_mode is None:
+            self.pending = self.probe
+            self.probe = ""
+        chunks, calls = self._process("")
+        if self.capture is not None:
+            literal = self.OPEN + self.capture
+            chunks.append(literal)
+            self.visible += literal
+            self.capture = None
+        if self.pending:
+            chunks.append(self.pending)
+            self.visible += self.pending
+            self.pending = ""
+        return chunks, calls
 
 
 def _make_config(pipe: Any, body: dict[str, Any]) -> Any:
@@ -177,7 +371,7 @@ def _make_config(pipe: Any, body: dict[str, Any]) -> Any:
     return cfg
 
 
-def _worker(messages: list[dict[str, str]], body: dict[str, Any], q: "queue.Queue[tuple[str, Any]]",
+def _worker(messages: list[dict[str, Any]], body: dict[str, Any], q: "queue.Queue[tuple[str, Any]]",
             cancel_ev: threading.Event, images: list[Any] | None = None) -> None:
     import openvino_genai as ov_genai
 
@@ -190,6 +384,8 @@ def _worker(messages: list[dict[str, str]], body: dict[str, Any], q: "queue.Queu
             pipe = STATE["pipe"]
             cfg = _make_config(pipe, body)
             history = ov_genai.ChatHistory(messages)
+            if body.get("tools"):
+                history.set_tools(body["tools"])
             extra = body.get("chat_template_kwargs") or {}
             if isinstance(extra, dict) and extra:
                 history.set_extra_context(extra)
@@ -207,10 +403,18 @@ def _worker(messages: list[dict[str, str]], body: dict[str, Any], q: "queue.Queu
             opened_in_prompt = prompt_text.rstrip().endswith("<think>")
             out: list[str] = []
             think = {"open": opened_in_prompt, "closed": False, "n": 0, "hit": False}
+            parser = _ToolOutputParser() if body.get("tools") else None
 
             def emit(sub: str) -> Any:
                 if sub:
-                    q.put(("delta", sub))
+                    if parser:
+                        pieces, calls = parser.feed(sub)
+                        for piece in pieces:
+                            q.put(("delta", piece))
+                        if calls:
+                            q.put(("tool_calls", calls))
+                    else:
+                        q.put(("delta", sub))
                 if cancel_ev.is_set():
                     return ov_genai.StreamingStatus.CANCEL
                 return ov_genai.StreamingStatus.RUNNING
@@ -242,11 +446,17 @@ def _worker(messages: list[dict[str, str]], body: dict[str, Any], q: "queue.Queu
             if think["hit"] and not cancel_ev.is_set():
                 # Nachdenken beenden und die eigentliche Antwort erzeugen lassen
                 close = "\n\n" + str(body.get("reasoning_budget_message") or "Genug überlegt.") + "\n</think>\n\n"
-                q.put(("delta", close))
+                emit(close)
                 cfg2 = _make_config(pipe, body)
                 cfg2.max_new_tokens = max(16, cfg.max_new_tokens - len(out))
                 cfg2.apply_chat_template = False
                 res = pipe.generate(prompt_text + "".join(out) + close, cfg2, emit)
+            if parser:
+                pieces, calls = parser.finish()
+                for piece in pieces:
+                    q.put(("delta", piece))
+                if calls:
+                    q.put(("tool_calls", calls))
             usage: dict[str, Any] = {}
             try:
                 pm = res.perf_metrics
@@ -290,8 +500,7 @@ async def chat_completions(request: Request) -> Any:
         if any(isinstance(m.get("content"), list) and any(isinstance(p, dict) and p.get("type") == "image_url"
                                                           for p in m["content"]) for m in body.get("messages", [])):
             return JSONResponse({"error": {"message": "image input is not supported by this model"}}, status_code=400)
-        messages = [{"role": m.get("role", "user"), "content": _flatten(m.get("content"))}
-                    for m in body.get("messages", [])]
+        messages = _chat_messages(body.get("messages", []))
     stream = bool(body.get("stream"))
     q: "queue.Queue[tuple[str, Any]]" = queue.Queue()
     # Läuft schon eine Antwort (z. B. aus einem anderen Chat), wartet diese Anfrage, bis das Modell frei ist.
@@ -307,30 +516,42 @@ async def chat_completions(request: Request) -> Any:
 
     if not stream:
         parts: list[str] = []
+        tool_calls: list[dict[str, Any]] = []
         while True:
             kind, val = await next_item()
             if kind == "delta":
                 parts.append(val)
+            elif kind == "tool_calls":
+                tool_calls.extend(val)
             elif kind == "error":
                 return JSONResponse({"error": {"message": val}}, status_code=500)
             else:
                 return {"id": cid, "object": "chat.completion", "created": created, "model": STATE["name"],
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(parts)},
-                                     "finish_reason": "stop"}], "usage": val.get("usage", {})}
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(parts),
+                                                              **({"tool_calls": tool_calls} if tool_calls else {})},
+                                     "finish_reason": "tool_calls" if tool_calls else "stop"}],
+                        "usage": val.get("usage", {})}
 
     async def gen() -> Any:
         try:
             yield _chunk(cid, created, {"role": "assistant", "content": ""})
+            tool_calls: list[dict[str, Any]] = []
             while True:
                 kind, val = await next_item()
                 if kind == "delta":
                     yield _chunk(cid, created, {"content": val})
+                elif kind == "tool_calls":
+                    start = len(tool_calls)
+                    tool_calls.extend(val)
+                    chunk_calls = [{"index": start + i, **call} for i, call in enumerate(val)]
+                    yield _chunk(cid, created, {"tool_calls": chunk_calls})
                 elif kind == "error":
                     yield "data: " + json.dumps({"error": {"message": val}}, ensure_ascii=False) + "\n\n"
                     break
                 else:
                     obj = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": STATE["name"],
-                           "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                           "choices": [{"index": 0, "delta": {},
+                                        "finish_reason": "tool_calls" if tool_calls else "stop"}],
                            "usage": val.get("usage", {})}
                     yield "data: " + json.dumps(obj) + "\n\n"
                     break

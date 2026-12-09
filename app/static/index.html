@@ -329,6 +329,8 @@
                     <svg class="ic"><use href="#i-paperclip"/></svg><input type="file" id="attachInput" multiple hidden>
                   </label>
                   <button class="btn icon" id="knBtn" type="button" title="Wissen: Antworten aus eigenen Dokumenten (mit Quellenangabe)"><svg class="ic"><use href="#i-library-big"/></svg></button>
+                  <button class="btn icon" id="chatToolsBtn" type="button" title="Werkzeuge für diesen Chat"><svg class="ic"><use href="#i-wrench"/></svg></button>
+                  <span id="chatToolsChip" class="tools-chip hidden"></span>
                   <button class="btn icon" id="micBtn" type="button" title="Spracheingabe: klicken, sprechen, nochmals klicken (lokale Spracherkennung)"><svg class="ic"><use href="#i-mic"/></svg></button>
                   <button class="btn icon hidden" id="enhanceBtn" type="button" title="Beschreibung verbessern: kurze Idee → ausführliche englische Bildbeschreibung (braucht zusätzlich ein geladenes Chatmodell)"><svg class="ic"><use href="#i-sparkles"/></svg></button>
                   <textarea id="input" rows="1" placeholder="Nachricht eingeben … (Enter = senden, Shift+Enter = neue Zeile)"></textarea>
@@ -567,5 +569,6 @@
 <script src="app.js"></script>
 <script src="images.js"></script>
 <script src="knowledge.js"></script>
+<script src="tools.js"></script>
 </body>
 </html>

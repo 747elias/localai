@@ -1345,7 +1345,11 @@
     const thinkOpen = streaming && (!sp.rest || sp.open);
     const thinkHtml = think.trim() ? `<details class="think" ${thinkOpen ? "open" : ""}><summary>Gedankengang${thinkOpen ? " …" : ""}</summary><div class="think-body">${esc(think.trim())}</div></details>` : "";
     const tools = (msg.tools || []).map(t => `<details class="tool-call"><summary>${ic(TOOL_ICONS[t.name] || "wrench", "sm")} ${esc(TOOL_NAMES[t.name] || t.name)}${t.error ? " – Fehler" : ""}</summary><pre>${esc(typeof t.args === "string" ? t.args : JSON.stringify(t.args || {}, null, 1))}\n→ ${esc(String(t.error || t.result || "").slice(0, 4000))}</pre></details>`).join("");
-    const files = (msg.files_out || []).map(f => `<a class="file-out" href="${esc(f.url)}" download="${esc(f.name)}">${ic("file-down")}<span>${esc(f.name)}</span><span class="muted small-text">${fmtBytes(f.size)}</span></a>`).join("");
+    const files = (msg.files_out || []).map(f => {
+      const image = /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(f.name || "");
+      return `<a class="file-out${image ? " preview" : ""}" href="${esc(f.url)}" download="${esc(f.name)}">${image
+        ? `<img class="file-preview" src="${esc(f.url)}" alt="${esc(f.name)}">` : ic("file-down")}<span>${esc(f.name)}</span><span class="muted small-text">${fmtBytes(f.size)}</span></a>`;
+    }).join("");
     const srcs = msg.sources || [];
     const src = srcs.length ? `<div class="sources"><span class="sources-title">${ic("library-big", "sm")} Quellen</span>${srcs.map((x, k) => x.url
       ? `<a class="source" href="${esc(x.url)}" target="_blank" rel="noopener noreferrer" title="${esc(x.snippet || x.url)}">[${k + 1}] ${esc(x.title || x.url)}</a>`
@@ -1369,7 +1373,12 @@
         return part;
       }
       if (inCode) return part;
-      return part.replace(/\[(\d{1,2})\]/g, (m, n) => { const x = srcs[+n - 1]; return x && !x.url ? `<button type="button" class="cite" ${srcAttrs(x, +n - 1)}>${n}</button>` : m; });
+      return part.replace(/\[(\d{1,2})\]/g, (m, n) => {
+        const x = srcs[+n - 1];
+        if (!x) return m;
+        if (x.url) return `<a class="cite cite-link" href="${esc(x.url)}" target="_blank" rel="noopener noreferrer" title="${esc(x.title || x.url)}">${n}</a>`;
+        return `<button type="button" class="cite" ${srcAttrs(x, +n - 1)}>${n}</button>`;
+      });
     }).join("");
   }
   const TOOL_NAMES = { calculator: "Rechner", datetime: "Datum & Zeit", convert_units: "Einheiten umrechnen", web_search: "Websuche", fetch_page: "Webseite lesen", run_python: "Python ausführen", create_file: "Datei erstellen", search_documents: "Dokumente durchsuchen", remember: "Gedächtnis" };
@@ -2095,6 +2104,7 @@
     const c = currentChat(), on = !!(c && S.gen[c.id]);
     $("#sendBtn").classList.toggle("hidden", on);
     $("#stopGenBtn").classList.toggle("hidden", !on);
+    if (window.LAI_tools) window.LAI_tools.refresh();
   }
   function abortGen(g) { g.userStopped = true; g.aborts.forEach(a => { try { a.abort(); } catch { /* */ } }); }
 

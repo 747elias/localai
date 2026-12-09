@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import (APP_VERSION, chats, config, devices, engines, export, gallery, hf, imgtools, knowledge, lan, media,
                models,
-               monitor, proc, runner, selftest, selfupdate, stats, store, tooljobs, voice)
+               monitor, proc, runner, selftest, selfupdate, stats, store, tooljobs, tools as chat_tools, voice)
 from .paths import (IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, OV_DIR, ROOT, STATIC_DIR, ensure_dirs,
                     find_uv)
 
@@ -39,6 +39,7 @@ STATE: dict[str, Any] = {"shutting_down": False}
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # noqa: ANN201
     ensure_dirs()
+    chat_tools.cleanup_runs()
     n = proc.cleanup_orphans(include_server=False)
     if n:
         log.info("%s verwaiste Prozesse beendet.", n)
@@ -486,50 +487,165 @@ async def _produce(job: ChatJob, base: str, body: dict[str, Any], fmt: str) -> N
     timings: dict[str, Any] = {}
     stopped = False
     try:
+        groups = [g for g in body.get("tools", []) if g in chat_tools.GROUPS] \
+            if isinstance(body.get("tools"), list) else []
+        if body.get("_tools_supported") and body.get("_memory") and store.get("memory").get("enabled", True):
+            groups = list(dict.fromkeys([*groups, "memory"]))
+        messages = [dict(m) if isinstance(m, dict) else m for m in body.get("messages", [])]
+        if groups:
+            hint = chat_tools.system_hint(groups)
+            if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+                messages[0]["content"] = str(messages[0].get("content") or "").rstrip() + "\n\n" + hint
+            else:
+                messages.insert(0, {"role": "system", "content": hint})
+        sources = list(body.get("_sources") or [])
+        tool_ctx = chat_tools.Ctx(sources=sources, knowledge=body.get("_knowledge") or [],
+                                  profile=str(body.get("_profile") or ""), cancelled=stop_ev.is_set)
         async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5), trust_env=False) as client:
-            async with client.stream("POST", base + "/v1/chat/completions", json=body) as r:
-                if r.status_code != 200:
-                    raw = (await r.aread()).decode("utf-8", "replace")
-                    try:
-                        err = json.loads(raw).get("error")
-                        err = err.get("message") if isinstance(err, dict) else err
-                    except (ValueError, AttributeError):
-                        err = raw
-                    job.push({"type": "error", "message": _friendly_chat_error(str(err or raw))})
-                    return
-                async for line in r.aiter_lines():
-                    if stop_ev.is_set():
-                        stopped = True
-                        break
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        obj = json.loads(data)
-                    except ValueError:
-                        continue
-                    if obj.get("error"):
-                        e = obj["error"]
-                        job.push({"type": "error", "message": _friendly_chat_error(
-                            e.get("message") if isinstance(e, dict) else str(e))})
+            for turn in range(6):
+                request_body = {k: v for k, v in body.items() if not k.startswith("_")}
+                request_body["messages"] = messages
+                if groups and turn < 5:
+                    request_body["tools"] = chat_tools.specs_for(groups)
+                else:
+                    request_body.pop("tools", None)
+                assistant_text = ""
+                calls: dict[int, dict[str, Any]] = {}
+                async with client.stream("POST", base + "/v1/chat/completions", json=request_body) as r:
+                    if r.status_code != 200:
+                        raw = (await r.aread()).decode("utf-8", "replace")
+                        try:
+                            err = json.loads(raw).get("error")
+                            err = err.get("message") if isinstance(err, dict) else err
+                        except (ValueError, AttributeError):
+                            err = raw
+                        job.push({"type": "error", "message": _friendly_chat_error(str(err or raw))})
                         return
-                    if obj.get("usage"):
-                        usage = obj["usage"]
-                    if obj.get("timings"):
-                        timings = obj["timings"]
-                    for ch in obj.get("choices") or []:
-                        delta = ch.get("delta") or {}
-                        for key, typ in (("reasoning_content", "think"), ("content", "delta")):
-                            txt = delta.get(key)
-                            if txt:
+                    async for line in r.aiter_lines():
+                        if stop_ev.is_set():
+                            stopped = True
+                            break
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(data)
+                        except ValueError:
+                            continue
+                        if obj.get("error"):
+                            e = obj["error"]
+                            job.push({"type": "error", "message": _friendly_chat_error(
+                                e.get("message") if isinstance(e, dict) else str(e))})
+                            return
+                        if obj.get("usage"):
+                            current = obj["usage"]
+                            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                                if isinstance(current.get(key), (int, float)):
+                                    usage[key] = usage.get(key, 0) + current[key]
+                            for key, value in current.items():
+                                if key not in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                                    usage[key] = value
+                        if obj.get("timings"):
+                            round_timings = obj["timings"]
+                            for key in ("prompt_n", "predicted_n"):
+                                if isinstance(round_timings.get(key), (int, float)):
+                                    timings[key] = timings.get(key, 0) + round_timings[key]
+                            round_tokens = round_timings.get("predicted_n")
+                            round_rate = round_timings.get("predicted_per_second")
+                            if isinstance(round_tokens, (int, float)) and isinstance(round_rate, (int, float)) \
+                                    and round_rate > 0:
+                                timings["_generation_seconds"] = timings.get("_generation_seconds", 0) + \
+                                    round_tokens / round_rate
+                            timings.update({k: v for k, v in round_timings.items()
+                                            if k not in ("prompt_n", "predicted_n")})
+                        if obj.get("usage") and not obj.get("timings") and \
+                                isinstance(obj["usage"].get("tokens_per_second"), (int, float)) \
+                                and obj["usage"]["tokens_per_second"] > 0:
+                            round_tokens = obj["usage"].get("completion_tokens")
+                            if isinstance(round_tokens, (int, float)):
+                                timings["_generation_seconds"] = timings.get("_generation_seconds", 0) + \
+                                    round_tokens / obj["usage"]["tokens_per_second"]
+                        for ch in obj.get("choices") or []:
+                            delta = ch.get("delta") or {}
+                            for key, typ in (("reasoning_content", "think"), ("content", "delta")):
+                                txt = delta.get(key)
+                                if txt:
+                                    if first is None:
+                                        first = time.perf_counter()
+                                    n_chunks += 1
+                                    if typ == "delta":
+                                        assistant_text += txt
+                                        job.text += txt
+                                    job.push({"type": typ, "text": txt})
+                            for partial in delta.get("tool_calls") or []:
+                                index = int(partial.get("index") or 0)
+                                call = calls.setdefault(index, {"id": "", "type": "function",
+                                                                 "function": {"name": "", "arguments": ""}})
+                                if partial.get("id"):
+                                    call["id"] = str(partial["id"])
+                                fn = partial.get("function") or {}
+                                call["function"]["name"] += str(fn.get("name") or "")
+                                arg_part = fn.get("arguments")
+                                if isinstance(arg_part, dict):
+                                    call["function"]["arguments"] = arg_part
+                                elif arg_part:
+                                    current = call["function"]["arguments"]
+                                    call["function"]["arguments"] = (current if isinstance(current, str) else
+                                                                     json.dumps(current, ensure_ascii=False)) + str(arg_part)
                                 if first is None:
                                     first = time.perf_counter()
                                 n_chunks += 1
-                                if typ == "delta":
-                                    job.text += txt
-                                job.push({"type": typ, "text": txt})
+                if stopped:
+                    break
+                ordered_calls = [calls[k] for k in sorted(calls)]
+                if not ordered_calls:
+                    break
+                for call in ordered_calls:
+                    if not call["id"]:
+                        call["id"] = "call_" + uuid.uuid4().hex[:16]
+                if turn >= 5 or not groups:
+                    notice = "Das Modell wollte erneut ein Werkzeug aufrufen; die Werkzeugrunde wurde beendet."
+                    job.text += notice
+                    job.push({"type": "delta", "text": notice})
+                    break
+                messages.append({"role": "assistant", "content": assistant_text or None,
+                                 "tool_calls": ordered_calls})
+                for call in ordered_calls:
+                    if stop_ev.is_set():
+                        stopped = True
+                        break
+                    fn = call["function"]
+                    name = str(fn.get("name") or "")
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    except ValueError:
+                        args = raw_args
+                    error = None
+                    try:
+                        result = await chat_tools.run(name, args, tool_ctx)
+                    except chat_tools.ToolError as exc:
+                        error = str(exc)
+                        result = error
+                    except Exception:
+                        log.exception("Unerwarteter Fehler im Chat-Werkzeug %s", name)
+                        error = "Das Werkzeug konnte wegen eines internen Fehlers nicht ausgeführt werden."
+                        result = error
+                    result = str(result)[:12000]
+                    job.push({"type": "tool", "name": name, "args": args, "result": result, "error": error})
+                    if tool_ctx.files:
+                        for info in tool_ctx.files:
+                            job.push({"type": "file", **info})
+                        tool_ctx.files.clear()
+                    if tool_ctx.sources_changed:
+                        job.push({"type": "sources", "sources": tool_ctx.sources})
+                        tool_ctx.sources_changed = False
+                    messages.append({"role": "tool", "tool_call_id": call["id"] or uuid.uuid4().hex,
+                                     "name": name, "content": result})
+                if stopped:
+                    break
         if stopped and fmt == "openvino":
             try:
                 async with httpx.AsyncClient(timeout=3, trust_env=False) as c:
@@ -541,7 +657,9 @@ async def _produce(job: ChatJob, base: str, body: dict[str, Any], fmt: str) -> N
         ttft = (first - t0) if first else None
         gen_time = (end - first) if first else None
         tps = None
-        if timings.get("predicted_per_second"):
+        if timings.get("_generation_seconds"):
+            tps = max(0.0, tokens - 1) / timings["_generation_seconds"] if tokens > 1 else 0.0
+        elif timings.get("predicted_per_second"):
             tps = float(timings["predicted_per_second"])
         elif usage.get("tokens_per_second"):
             tps = float(usage["tokens_per_second"])
@@ -628,6 +746,15 @@ async def chat(payload: dict[str, Any] = Body(...)) -> Any:
     messages, kn_sources = await _knowledge_for(payload, messages, eng.state)
     body: dict[str, Any] = {"messages": messages, "stream": True,
                             "stream_options": {"include_usage": True}}
+    if isinstance(payload.get("tools"), list) and eng.state.get("supports_tools"):
+        body["tools"] = payload["tools"]
+    if payload.get("knowledge"):
+        body["_knowledge"] = payload["knowledge"]
+    if kn_sources:
+        body["_sources"] = kn_sources
+    body["_memory"] = bool(payload.get("memory"))
+    body["_profile"] = str(payload.get("profile") or "")
+    body["_tools_supported"] = bool(eng.state.get("supports_tools"))
     if payload.get("temperature") is not None:
         body["temperature"] = float(payload["temperature"])
     if payload.get("max_tokens"):
@@ -655,6 +782,16 @@ async def chat(payload: dict[str, Any] = Body(...)) -> Any:
         job.after = {}
     job.task = asyncio.create_task(_produce(job, base, body, ms["format"]))
     return _stream(job, 0)
+
+
+@app.get("/api/outputs/{oid}/{name}")
+def output_download(oid: str, name: str) -> Any:
+    path = chat_tools.out_path(oid, name)
+    if path is None:
+        raise HTTPException(404, "Die Datei wurde nicht gefunden.")
+    from fastapi.responses import FileResponse
+
+    return FileResponse(path, headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(path.name)}"})
 
 
 def _last_user_text(messages: list[Any]) -> str:
