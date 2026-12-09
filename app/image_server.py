@@ -33,7 +33,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 log = logging.getLogger("image_server")
 
-STATE: dict[str, Any] = {"status": "loading", "error": None, "t2i": None, "i2i": None, "name": "", "device": "",
+STATE: dict[str, Any] = {"status": "loading", "error": None, "t2i": None, "i2i": None, "inpaint": None,
+                         "lora_key": "", "adapter_cfg": None, "adapters": None, "lora_dir": "", "name": "", "device": "",
                          "cls": "", "loaded_at": None, "model": "", "cfg": {}, "video": False}
 GEN_LOCK = threading.Lock()
 CURRENT_CANCEL: dict[str, threading.Event | None] = {"ev": None}
@@ -110,6 +111,62 @@ def _image_to_tensor(data_url: str, width: int, height: int) -> Any:
     return ov.Tensor(arr)
 
 
+def _mask_to_tensor(data_url: str, width: int, height: int) -> Any:
+    """Maske (weiss = neu malen) als 1 × H × W × 3-Tensor; bei transparenten Masken zählt die Deckkraft."""
+    import numpy as np
+    import openvino as ov
+    from PIL import Image
+
+    raw = data_url.split(",", 1)[1] if data_url.startswith("data:") else data_url
+    img = Image.open(io.BytesIO(base64.b64decode(raw)))
+    img = img.getchannel("A") if img.mode in ("RGBA", "LA") else img.convert("L")
+    img = img.resize((width, height), Image.BILINEAR).convert("RGB")
+    return ov.Tensor(np.array(img, dtype=np.uint8)[None])
+
+
+def _pipe_kw() -> dict[str, Any]:
+    kw = dict(STATE.get("props") or {})
+    if STATE.get("adapter_cfg") is not None:
+        kw["adapters"] = STATE["adapter_cfg"]
+    return kw
+
+
+def _set_loras(loras: list[dict[str, Any]], q: "queue.Queue[tuple[str, Any]]", steps: int) -> None:
+    """LoRA-Dateien (models/loras/…) einbinden. Ändert sich die Auswahl der Dateien, werden die Pipelines
+    neu aufgebaut; nur die Stärke zu ändern geht ohne Neuaufbau."""
+    import openvino_genai as ov_genai
+
+    files = []
+    for x in loras:
+        p = os.path.realpath(os.path.join(STATE["lora_dir"], str(x["file"])))
+        if not p.startswith(os.path.realpath(STATE["lora_dir"]) + os.sep) or not os.path.isfile(p):
+            raise RuntimeError(f"LoRA-Datei nicht gefunden: {x['file']}")
+        files.append((p, max(-2.0, min(2.0, float(x.get("weight") or 1.0)))))
+    key = "|".join(sorted(p for p, _w in files))
+    if key != STATE.get("lora_key"):
+        q.put(("progress", {"step": 0, "total": steps, "stage": "LoRA einbinden"}))
+        if files:
+            cfg = ov_genai.AdapterConfig()
+            STATE["adapter_objs"] = {p: ov_genai.Adapter(p) for p, _w in files}
+            for p, w in files:
+                cfg.add(STATE["adapter_objs"][p], w)
+            STATE["adapter_cfg"] = cfg
+        else:
+            STATE["adapter_cfg"] = None
+            STATE["adapter_objs"] = {}
+        STATE["t2i"] = ov_genai.Text2ImagePipeline(STATE["model"], STATE["device"], **_pipe_kw())
+        STATE["i2i"] = None
+        STATE["inpaint"] = None
+        STATE["lora_key"] = key
+    if files:
+        cfg = ov_genai.AdapterConfig()
+        for p, w in files:
+            cfg.add(STATE["adapter_objs"][p], w)
+        STATE["adapters"] = cfg
+    else:
+        STATE["adapters"] = None
+
+
 def _to_png(tensor: Any) -> bytes:
     import numpy as np
     from PIL import Image
@@ -165,11 +222,27 @@ def _worker(body: dict[str, Any], q: "queue.Queue[tuple[str, Any]]", cancel_ev: 
             if STATE["video"]:
                 _video(body, prompt, kw, d, width, height, seed, t0, q, cancel_ev)
                 return
-            if body.get("image"):
+            loras = [x for x in (body.get("loras") or []) if isinstance(x, dict) and x.get("file")]
+            if loras or STATE.get("lora_key"):
+                _set_loras(loras, q, steps)
+                if STATE.get("adapters") is not None:
+                    kw["adapters"] = STATE["adapters"]
+            if body.get("control"):
+                raise RuntimeError("Skizze/Pose (ControlNet) geht nur mit GGUF-Bildmodellen (stable-diffusion.cpp), "
+                                   "nicht mit OpenVINO.")
+            if body.get("mask") and body.get("image"):
+                if STATE.get("inpaint") is None:
+                    q.put(("progress", {"step": 0, "total": steps, "stage": "Neumalen vorbereiten"}))
+                    STATE["inpaint"] = ov_genai.InpaintingPipeline(STATE["model"], STATE["device"],
+                                                                   **_pipe_kw())
+                img = _image_to_tensor(str(body["image"]), width, height)
+                mask = _mask_to_tensor(str(body["mask"]), width, height)
+                kw["strength"] = max(0.05, min(1.0, float(body.get("strength") or 1.0)))
+                out = STATE["inpaint"].generate(prompt, img, mask, **kw)
+            elif body.get("image"):
                 if STATE["i2i"] is None:
                     q.put(("progress", {"step": 0, "total": steps, "stage": "Bild → Bild vorbereiten"}))
-                    STATE["i2i"] = ov_genai.Image2ImagePipeline(STATE["model"], STATE["device"],
-                                                                 **(STATE.get("props") or {}))
+                    STATE["i2i"] = ov_genai.Image2ImagePipeline(STATE["model"], STATE["device"], **_pipe_kw())
                 img = _image_to_tensor(str(body["image"]), width, height)
                 kw["strength"] = max(0.05, min(1.0, float(body.get("strength") or 0.6)))
                 kw.pop("width"), kw.pop("height")
@@ -261,7 +334,8 @@ def health() -> JSONResponse:
 @app.get("/info")
 def info() -> dict[str, Any]:
     return {"kind": "video" if STATE["video"] else "image", "class": STATE["cls"], "defaults": STATE["cfg"],
-            "name": STATE["name"], "device": STATE["device"], "image_to_image": True, "video": STATE["video"]}
+            "name": STATE["name"], "device": STATE["device"], "image_to_image": True, "video": STATE["video"],
+            "engine": "openvino", "inpaint": not STATE["video"], "lora": not STATE["video"], "control_net": ""}
 
 
 @app.post("/v1/cancel")
@@ -305,11 +379,13 @@ def main() -> None:
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--cache-dir", default="cache/openvino")
     ap.add_argument("--name", default="")
+    ap.add_argument("--lora-dir", default="")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     STATE["name"] = args.name or os.path.basename(args.model.rstrip("/\\"))
     STATE["device"] = args.device
     STATE["model"] = args.model
+    STATE["lora_dir"] = args.lora_dir or os.path.join(os.path.dirname(os.path.dirname(args.model.rstrip("/\\"))), "loras")
     threading.Thread(target=load_pipeline, args=(args,), daemon=True).start()
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 

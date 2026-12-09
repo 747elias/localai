@@ -199,16 +199,23 @@ Bildmodelle erzeugen im **Chat** Bilder aus einer Beschreibung, lokal auf CPU od
      * **Schritte**: mehr = detaillierter, aber langsamer; leer = Standard des Modells.
      * **Seed**: gleicher Seed + gleiche Beschreibung = gleiches Bild; leer = jedes Mal neu.
      * **Ohne**: was nicht auf dem Bild sein soll (nicht bei allen Modellen).
+     * **Stil**: Vorlagen wie Foto, Aquarell, Anime, Ölgemälde, Pixel-Art … (ergänzt die Beschreibung).
+     * **Anzahl**: 1–4 Varianten auf einmal (gleiche Beschreibung, aufeinanderfolgende Seeds).
+     * **LoRA**: Stil- oder Figuren-Erweiterung (siehe *Galerie und Bildwerkzeuge*).
+     * **✨ Beschreibung verbessern** (Knopf links im Eingabefeld): macht aus einer kurzen Idee („Katze auf
+       Sofa“) eine ausführliche englische Bildbeschreibung. Braucht zusätzlich ein geladenes Chatmodell.
    * Während das Bild entsteht, siehst du den Fortschritt (Schritt x von y). *Antwort stoppen* bricht ab.
    * Unter jedem Bild:
      * **⬇ Speichern**
      * **🎲 Seed übernehmen**: um Varianten desselben Bildes zu erzeugen.
+     * **🪄 Bearbeiten**: Hochskalieren, Gesichter verbessern, Hintergrund entfernen, Neu malen, Erweitern …
      * Klick aufs Bild: volle Grösse.
    * **Bild → Bild**: Mit 📎 ein Bild anhängen und beschreiben, wie es aussehen soll (z. B. „the same
      house in summer“). **Veränderung** bestimmt, wie stark das Bild verändert wird.
      Beim ersten Mal wird dafür ein zweiter Teil des Modells geladen (braucht zusätzlich RAM).
 * Die Bilder liegen in `data/images/` und bleiben bei Updates erhalten.
-  Löscht man den Chat, werden auch seine Bilder gelöscht.
+  Löscht man den Chat, werden auch seine Bilder gelöscht. Alle Bilder und Videos findest du auch in der
+  **Galerie** (siehe unten).
 
 ## Videos erzeugen (Text → Video, Bild → Video)
 
@@ -226,6 +233,42 @@ passieren soll. Mit 📎 ein Startbild anhängen = **Bild → Video** (je nach M
 * Das Video erscheint im Chat mit Abspielknopf, **⬇ Speichern** und **🎲 Seed übernehmen**.
   Format: WebM (GGUF) bzw. animiertes WebP (OpenVINO). Gespeichert in `data/images/`.
 
+## Galerie und Bildwerkzeuge
+
+Unter **Bilder** (linke Leiste) liegen zwei Seiten:
+
+* **Galerie**: alle erzeugten und bearbeiteten Bilder und Videos – durchsuchen (Beschreibung, Modell), nach
+  Art filtern, gross ansehen, herunterladen, löschen. Ein Klick zeigt die Einstellungen (Beschreibung, Seed,
+  Grösse, Schritte, Modell). **Einstellungen übernehmen** setzt sie im Chat ein, **Im Chat anhängen** nimmt das
+  Bild als Vorlage (Bild → Bild).
+* **Werkzeuge** – jedes Werkzeug nimmt ein Bild aus der Galerie oder ein eigenes Bild (Datei, Drag & Drop).
+  Das Ergebnis landet in der Galerie; bei Bildern zeigt ein Schieberegler *vorher/nachher*.
+
+  | Werkzeug | Was es macht | Braucht |
+  |---|---|---|
+  | **Hochskalieren** ×2/×4 | schärfer und grösser; *Foto* (Real-ESRGAN) oder *Zeichnung/Anime* | 36 MB bzw. 2 MB (einmalig) |
+  | **Gesichter verbessern** | unscharfe/kleine Gesichter wiederherstellen (GFPGAN oder CodeFormer) | 350 MB bzw. 390 MB |
+  | **Hintergrund entfernen** | Motiv freistellen: transparent, weiss oder eigene Farbe (BiRefNet) | 115 MB |
+  | **Text erkennen (OCR)** | Text aus Fotos, Screenshots, Scans – kopieren, speichern, im Chat verwenden | 10 MB |
+  | **Bereich neu malen** | Stelle mit dem Pinsel markieren und neu beschreiben (Inpainting) | Bildmodell |
+  | **Bild erweitern** | über den Rand hinaus weitermalen (Outpainting), 25–100 % | Bildmodell |
+  | **Varianten** | 1–4 ähnliche Bilder zu einem vorhandenen Bild | Bildmodell |
+  | **Skizze → Bild** | grob zeichnen, das Modell macht ein Bild daraus; optional *genau an die Linien* (ControlNet) | Bildmodell (+690 MB) |
+  | **Pose → Bild** | Strichfigur in die gewünschte Haltung ziehen (Vorlagen: stehen, winken, sitzen …) | SD-1.5-Modell (GGUF) + 690 MB |
+  | **Bild animieren** | aus einem Bild ein kurzes Video | Videomodell (z. B. Wan 2.2 TI2V) |
+  | **Video flüssiger** | Zwischenbilder berechnen: doppelte bis vierfache Bildrate | – |
+  | **Video hochskalieren** | jedes Einzelbild ×2/×4 | 36 MB |
+
+  Die kleinen Zusatzmodelle lädt LocalAI beim ersten Gebrauch über den Knopf *Jetzt herunterladen* (Fortschritt
+  auch unter *Modelle → Downloads*). Sie liegen in `models/tools/` und laufen mit OpenVINO direkt im Server,
+  auf dem Grafikchip oder der CPU (*Einstellungen → Bilder & LoRA → Gerät*). Nach 5 Minuten ohne Nutzung
+  werden sie aus dem Speicher entfernt.
+* **LoRA** (*Einstellungen → Bilder & LoRA*): Link zu einer LoRA auf Hugging Face einfügen (`.safetensors`), dann
+  im Chat bei **LoRA** wählen und die Stärke einstellen. Die LoRA muss zum Bildmodell passen (z. B. SD 1.5 oder
+  SDXL). Liegen in `models/loras/`.
+* **ControlNet** (Skizze genau, Pose) funktioniert mit Stable-Diffusion-1.5-Modellen im GGUF-Format. LocalAI
+  startet das Bildmodell dafür kurz mit dem ControlNet neu.
+
 ## Dateien und Bilder im Chat anhängen
 
 Mit **📎** (oder per Drag & Drop bzw. Einfügen mit Strg+V) lassen sich Dateien anhängen – auch mehrere.
@@ -233,7 +276,8 @@ Mit **📎** (oder per Drag & Drop bzw. Einfügen mit Strg+V) lassen sich Dateie
 * **Dokumente** (alle Chatmodelle): PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), OpenDocument
   (.odt/.ods/.odp), RTF sowie Text- und Code-Dateien (.txt, .md, .csv, .json, .py, .js …).
   LocalAI liest den **Text** aus und gibt ihn dem Modell zusammen mit deiner Frage („Fasse zusammen“,
-  „Was steht auf Seite 3?“). Bilder in Dokumenten und eingescannte PDFs werden nicht gelesen.
+  „Was steht auf Seite 3?“). **Eingescannte PDFs** liest LocalAI mit der Texterkennung (OCR, 10 MB, einmalig
+  unter *Einstellungen → Bilder & LoRA* oder im *Wissen* herunterladen). Bilder in Dokumenten werden nicht gelesen.
   Ist die Datei grösser als die Kontextgrösse des Modells, warnt LocalAI – dann eine grössere
   Kontextgrösse wählen. Alte Formate (.doc/.xls/.ppt) bitte als .docx/.xlsx/.pptx oder PDF speichern.
 * **Bilder** (Fotos, Screenshots): nur mit Modellen mit **Bildverständnis** (👁 im Chat):
@@ -243,6 +287,33 @@ Mit **📎** (oder per Drag & Drop bzw. Einfügen mit Strg+V) lassen sich Dateie
     einen roten Kreis richtig.
 * Bei **Bild- und Videomodellen** ist ein angehängtes Bild die Vorlage (Bild → Bild bzw. Bild → Video).
 * Was das gewählte Modell nicht kann, lässt sich nicht anhängen (📎 zeigt dann nur passende Dateien).
+
+## Wissen: eigene Dokumente befragen (mit Quellenangabe)
+
+Für viele oder lange Dokumente gibt es **Wissen** (linke Leiste):
+
+1. **Sammlung anlegen** (z. B. „Wohnung“, „Steuern 2025“, „Anleitungen“) und **Dateien hinzufügen** – PDF, Word,
+   Excel, PowerPoint, OpenDocument, Text, Code und auch **Scans und Fotos von Dokumenten** (Texterkennung).
+   LocalAI liest jede Datei einmal ein (Fortschritt pro Datei) und teilt sie in kurze Abschnitte mit Seitenzahl.
+2. **Im Chat fragen**: öffnet einen Chat, der mit dieser Sammlung antwortet. In jedem Chat lässt sich Wissen auch
+   über den Knopf **📚** im Eingabefeld ein- und ausschalten (mehrere Sammlungen möglich).
+   LocalAI sucht zu jeder Frage die passendsten Abschnitte und gibt sie dem Modell. Die Antwort enthält
+   **Verweise [1] [2]**, unter der Antwort stehen die **Quellen** (Datei, Seite). Ein Klick zeigt die Stelle
+   und öffnet die Datei – bei PDFs direkt auf der richtigen Seite.
+3. **Zusammenfassen** (bei jeder Datei): kurz, Übersicht oder ausführlich. Lange Dokumente liest das Modell in
+   Teilen und führt die Notizen danach zusammen (Fortschritt „Teil 3 von 12“). Das Ergebnis erscheint als
+   neuer Chat, in dem du gleich weiterfragen kannst.
+
+* **Suche**: ohne Zusatz nach **Stichwörtern**. Mit dem **Suchmodell** (BGE-M3, mehrsprachig, 580 MB, einmalig
+  links unter *Suche* laden) findet LocalAI auch Stellen, die dieselbe Sache mit anderen Worten beschreiben
+  (Frage „Darf ich ein Haustier halten?“ → Abschnitt über Katzen und Hunde). Bereits eingelesene Dateien werden
+  danach automatisch nachbearbeitet.
+* Das Suchfeld *Ausprobieren* zeigt genau die Abschnitte, die das Modell im Chat bekommen würde.
+* **Gelesenen Text ansehen** (Menü ⋮ einer Datei) zeigt, was LocalAI aus der Datei gelesen hat – nützlich bei
+  Scans.
+* Gute Antworten mit Quellenverweisen geben Modelle ab ca. 3–4 Milliarden Parametern (z. B. Qwen3 4B,
+  Gemma 3 4B). Sehr kleine Modelle (unter 2B) lassen die Verweise oft weg – die Quellenliste erscheint trotzdem.
+* Alles bleibt lokal in `data/knowledge/` (Kopien der Dateien, gelesener Text, Suchindex).
 
 ## Zugriff vom Handy oder Tablet (Heimnetz)
 
@@ -414,7 +485,10 @@ localai/
   data/chats/         alle Chats (eine Datei pro Chat, für alle Geräte gleich)
   data/stats.json       gemessene Tokens/s und Ladezeiten pro Modell und Gerät
   data/installed.json   installierte LocalAI-Version (für die Update-Prüfung)
-  data/images/          im Chat erzeugte Bilder
+  data/images/          erzeugte und bearbeitete Bilder/Videos (Galerie, mit Einstellungen als .json daneben)
+  data/knowledge/       Wissen: Sammlungen, Kopien der Dateien, gelesener Text, Suchindex
+  models/tools/         kleine Zusatzmodelle (Hochskalieren, Gesichter, Freistellen, Texterkennung, Suchmodell)
+  models/loras/, models/controlnet/   LoRAs und ControlNets für Bildmodelle
   tools/                uv und Python 3.12
   .venv/                Python-Pakete
 ```

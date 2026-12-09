@@ -16,7 +16,9 @@ import httpx
 import psutil
 
 from . import config, devices, engines, proc, stats
-from .paths import IS_WINDOWS, ENGINE_PORT_START, HF_HOME_DIR, LOGS_DIR, OV_CACHE_DIR, ROOT, python_exe
+from .paths import IS_WINDOWS, ENGINE_PORT_START, HF_HOME_DIR, LOGS_DIR, MODELS_DIR, OV_CACHE_DIR, ROOT, python_exe
+
+LORA_DIR = MODELS_DIR / "loras"
 
 log = logging.getLogger("localai.runner")
 
@@ -222,7 +224,9 @@ class Engine:
                                "format": model["format"], "device": device, "ctx": ctx,
                                "ngl": ngl, "started_at": time.time(), "ssd": ssd,
                                "size": int(model.get("size") or 0), "stage": "Engine starten",
-                               "kind": "image" if model.get("kind") in ("image", "video") else "chat"})
+                               "kind": "image" if model.get("kind") in ("image", "video") else "chat",
+                               "media": model.get("kind") if model.get("kind") in ("image", "video") else None,
+                               "sd_family": model.get("sd_family"), "controlnet": model.get("controlnet") or ""})
         threading.Thread(target=self._load_worker, args=(gen, model, device, ctx, ngl, use_mmproj, ssd),
                          daemon=True, name="engine-load").start()
 
@@ -263,7 +267,10 @@ class Engine:
             if not model.get("sd_family"):
                 raise RuntimeError(model.get("sd_unsupported_text") or "Dieses Bildmodell wird nicht unterstützt.")
             cmd = [python_exe(), "-m", "app.sd_server", "--model", model["path"], "--family", model["sd_family"],
-                   "--device", "GPU" if device == "GPU" else "CPU", "--port", str(port), "--name", model["name"]]
+                   "--device", "GPU" if device == "GPU" else "CPU", "--port", str(port), "--name", model["name"],
+                   "--lora-dir", str(LORA_DIR)]
+            if model.get("controlnet"):
+                cmd += ["--control-net", str(model["controlnet"])]
             env["HF_HOME"] = str(HF_HOME_DIR)
             env["PYTHONUNBUFFERED"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
@@ -290,7 +297,8 @@ class Engine:
         cache = OV_CACHE_DIR / device.split(".")[0]
         if model.get("kind") in ("image", "video"):
             cmd = [python_exe(), "-m", "app.image_server", "--model", model["path"], "--device", ov_dev,
-                   "--port", str(port), "--cache-dir", str(cache / "image"), "--name", model["name"]]
+                   "--port", str(port), "--cache-dir", str(cache / "image"), "--name", model["name"],
+                   "--lora-dir", str(LORA_DIR)]
         else:
             cmd = [python_exe(), "-m", "app.ov_server", "--model", model["path"], "--device", ov_dev,
                    "--port", str(port), "--ctx", str(ctx), "--cache-dir", str(cache), "--name", model["name"]]

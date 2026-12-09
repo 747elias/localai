@@ -22,8 +22,10 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import APP_VERSION, chats, config, devices, engines, export, hf, lan, models, monitor, proc, runner, selftest, selfupdate, stats, store, voice
-from .paths import (DATA_DIR, IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, OV_DIR, ROOT, STATIC_DIR, ensure_dirs,
+from . import (APP_VERSION, chats, config, devices, engines, export, gallery, hf, imgtools, knowledge, lan, media,
+               models,
+               monitor, proc, runner, selftest, selfupdate, stats, store, tooljobs, voice)
+from .paths import (IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, OV_DIR, ROOT, STATIC_DIR, ensure_dirs,
                     find_uv)
 
 log = logging.getLogger("localai.server")
@@ -49,6 +51,7 @@ async def lifespan(app: FastAPI):  # noqa: ANN201
         log.exception("Chats konnten nicht geladen werden")
     monitor.start()
     manager.start_watchdog()
+    imgtools.set_device(str(config.load().get("tools_device") or "AUTO"))
     if voice.settings()["voice_autostart"] and voice.scan():
         threading.Thread(target=_voice_autostart, daemon=True, name="voice-autostart").start()
     if not (ROOT / ".git").exists():  # bei jedem Programmstart einmal nach Updates suchen (nur prüfen, nichts installieren)
@@ -619,8 +622,10 @@ async def chat(payload: dict[str, Any] = Body(...)) -> Any:
     if eng.state.get("kind") == "image":
         return _start_image_job(eng, base, payload)
     messages = payload.get("messages") or []
+    question = _last_user_text(messages)
     if payload.get("memory"):
         messages = _with_memory(messages, str(payload.get("profile") or ""))
+    messages, kn_sources = await _knowledge_for(payload, messages, eng.state)
     body: dict[str, Any] = {"messages": messages, "stream": True,
                             "stream_options": {"include_usage": True}}
     if payload.get("temperature") is not None:
@@ -639,11 +644,13 @@ async def chat(payload: dict[str, Any] = Body(...)) -> Any:
                   {"id": ms.get("model_id"), "device": ms.get("device"), "ssd": bool(ms.get("ssd")),
                    "name": ms.get("model_name"), "base": base, "format": ms.get("format")})
     CHAT_JOBS[jid] = job
+    if kn_sources:
+        job.push({"type": "sources", "sources": kn_sources})
     if payload.get("auto_title") and job.chat_id:
         job.after["title"] = str(payload.get("title_old") or "")
     if payload.get("memory") and store.get("memory").get("auto"):
         job.after["memory"] = str(payload.get("profile") or "")
-    job.after["question"] = _last_user_text(messages)
+    job.after["question"] = question
     if len(job.after) == 1:
         job.after = {}
     job.task = asyncio.create_task(_produce(job, base, body, ms["format"]))
@@ -695,6 +702,7 @@ async def complete_text(base: str, messages: list[dict[str, Any]], st: dict[str,
 def _clean_title(t: str) -> str:
     t = t.strip().splitlines()[0] if t.strip() else ""
     t = re.sub(r"^(titel|title)\s*:\s*", "", t, flags=re.I)
+    t = re.sub(r"\s*\[\d{1,2}\]", "", t)  # Quellenverweise
     t = t.strip(" \"'„“«»*#`.")
     return t[:60]
 
@@ -743,10 +751,63 @@ async def _extract_memory(base: str, st: dict[str, Any], question: str, profile:
 
 
 # --------------------------------------------------------------------------- Bilder erzeugen (Text → Bild, Bild → Bild)
-IMAGES_DIR = DATA_DIR / "images"  # erzeugte Bilder (Laufzeitdaten, bleiben bei Updates erhalten)
-IMAGE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}\.(png|webm|mp4|webp|avi)$")
-MEDIA_TYPES = {"png": "image/png", "webm": "video/webm", "mp4": "video/mp4", "webp": "image/webp",
-               "avi": "video/x-msvideo"}
+IMAGES_DIR = gallery.IMAGES_DIR  # erzeugte Bilder (Laufzeitdaten, bleiben bei Updates erhalten)
+IMAGE_NAME_RE = gallery.NAME_RE
+MEDIA_TYPES = gallery.MEDIA_TYPES
+
+# Stil-Vorlagen: werden an die Beschreibung angehängt (Bildmodelle verstehen Englisch am besten)
+IMAGE_STYLES: dict[str, dict[str, str]] = {
+    "photo": {"label": "Foto", "add": "professional photograph, natural lighting, sharp focus, highly detailed, 35mm",
+              "neg": "drawing, painting, cartoon, blurry, deformed"},
+    "cinematic": {"label": "Kinofilm", "add": "cinematic film still, dramatic lighting, shallow depth of field, "
+                  "anamorphic, color graded", "neg": "cartoon, drawing, flat lighting"},
+    "portrait": {"label": "Porträt", "add": "studio portrait photo, soft light, bokeh background, 85mm lens, "
+                 "detailed skin", "neg": "cartoon, deformed face, extra fingers"},
+    "anime": {"label": "Anime", "add": "anime style illustration, clean line art, vibrant colors, cel shading",
+              "neg": "photo, realistic, 3d render"},
+    "comic": {"label": "Comic", "add": "comic book style, bold ink outlines, halftone shading, vivid colors",
+              "neg": "photo, realistic"},
+    "watercolor": {"label": "Aquarell", "add": "watercolor painting, soft washes, paper texture, delicate colors",
+                   "neg": "photo, 3d render, harsh lines"},
+    "oil": {"label": "Ölgemälde", "add": "oil painting on canvas, visible brush strokes, rich colors, classical",
+            "neg": "photo, 3d render"},
+    "pencil": {"label": "Bleistiftzeichnung", "add": "detailed pencil sketch, graphite, cross hatching, "
+               "monochrome, paper texture", "neg": "color, photo"},
+    "render3d": {"label": "3D-Grafik", "add": "3d render, octane render, global illumination, highly detailed, "
+                 "studio lighting", "neg": "drawing, sketch, flat"},
+    "pixel": {"label": "Pixel-Art", "add": "pixel art, 16-bit retro game style, limited palette, crisp pixels",
+              "neg": "photo, blurry, smooth gradients"},
+    "fantasy": {"label": "Fantasy", "add": "epic fantasy art, magical atmosphere, intricate details, "
+                "dramatic sky, concept art", "neg": "photo, modern"},
+    "minimal": {"label": "Minimalistisch", "add": "minimalist flat design, simple shapes, clean background, "
+                "pastel colors", "neg": "cluttered, detailed texture, photo"},
+    "vintage": {"label": "Vintage", "add": "vintage photograph, 1970s film, grain, faded colors, nostalgic",
+                "neg": "modern, digital, oversaturated"},
+    "logo": {"label": "Logo/Icon", "add": "simple vector logo, flat icon, centered, white background, "
+             "clean geometric shapes", "neg": "photo, text, watermark, complex background"},
+}
+IMAGE_KINDS = ("generated", "variation", "inpaint", "outpaint", "sketch", "pose", "animate")
+
+
+def _image_engine(model_id: str | None, video: bool | None = None) -> Any:
+    """Geladenes Bild-/Videomodell: das gewünschte, sonst das zuletzt benutzte passende."""
+    if model_id:
+        eng = manager.get(model_id)
+        if eng and eng.state.get("kind") == "image":
+            return eng
+    cands = [e for e in manager.list() if e.state.get("kind") == "image" and e.state.get("state") in ("ready", "loading")
+             and (video is None or (e.state.get("media") == "video") == video)]
+    cands.sort(key=lambda e: -(e.last_used or 0))
+    return cands[0] if cands else None
+
+
+def _apply_style(prompt: str, neg: str, style: str) -> tuple[str, str]:
+    st = IMAGE_STYLES.get(style)
+    if not st:
+        return prompt, neg
+    prompt = f"{prompt}, {st['add']}"
+    neg = ", ".join(x for x in (neg, st.get("neg", "")) if x)
+    return prompt, neg
 
 
 def _start_image_job(eng: Any, base: str, payload: dict[str, Any]) -> StreamingResponse:
@@ -759,16 +820,37 @@ def _start_image_job(eng: Any, base: str, payload: dict[str, Any]) -> StreamingR
                     p.get("text", "") for p in (c or []) if isinstance(p, dict) and p.get("type") == "text")
                 break
     prompt = prompt.strip()
-    if not prompt:
-        raise HTTPException(400, "Bitte beschreiben, was auf dem Bild zu sehen sein soll.")
     opts = payload.get("image_opts") if isinstance(payload.get("image_opts"), dict) else {}
-    req: dict[str, Any] = {"prompt": prompt[:2000]}
-    for k in ("width", "height", "steps", "seed", "guidance", "negative_prompt", "strength", "frames", "fps"):
+    kind = str(payload.get("kind") or "generated")
+    if kind not in IMAGE_KINDS:
+        kind = "generated"
+    if not prompt and kind not in ("inpaint", "outpaint", "animate", "variation"):
+        raise HTTPException(400, "Bitte beschreiben, was auf dem Bild zu sehen sein soll.")
+    style = str(opts.get("style") or "")
+    req: dict[str, Any] = {}
+    for k in ("width", "height", "steps", "seed", "guidance", "negative_prompt", "strength", "frames", "fps",
+              "control_strength"):
         if opts.get(k) not in (None, ""):
             req[k] = opts[k]
-    img = payload.get("image")
-    if isinstance(img, str) and img.startswith("data:image/"):
-        req["image"] = img
+    full_prompt, neg = _apply_style(prompt, str(req.get("negative_prompt") or ""), style)
+    req["prompt"] = full_prompt[:2000]
+    if neg:
+        req["negative_prompt"] = neg[:1000]
+    for k in ("image", "mask", "control"):
+        v = payload.get(k)
+        if isinstance(v, str) and v.startswith("data:image/"):
+            req[k] = v
+    loras = []
+    for x in (opts.get("loras") or [])[:4]:
+        if isinstance(x, dict) and x.get("file") and ".." not in str(x["file"]).replace("\\", "/").split("/"):
+            loras.append({"file": str(x["file"]), "path": str(x["file"]).replace("\\", "/"),
+                          "weight": max(-2.0, min(2.0, float(x.get("weight") or 1.0)))})
+    if loras:
+        req["loras"] = loras
+    try:
+        count = max(1, min(4, int(opts.get("count") or 1)))
+    except (TypeError, ValueError):
+        count = 1
     jid = str(payload.get("job_id") or "")
     if not JOB_ID_RE.match(jid):
         jid = uuid.uuid4().hex[:16]
@@ -780,16 +862,22 @@ def _start_image_job(eng: Any, base: str, payload: dict[str, Any]) -> StreamingR
                   {"id": ms.get("model_id"), "device": ms.get("device"), "ssd": False,
                    "name": ms.get("model_name"), "base": base, "format": ms.get("format"), "kind": "image"})
     CHAT_JOBS[jid] = job
-    job.task = asyncio.create_task(_produce_image(job, base, req))
+    meta = {"kind": kind, "prompt": prompt, "style": style or None, "model": ms.get("model_name"),
+            "model_id": ms.get("model_id"), "chat_id": job.chat_id or None,
+            "source": str(payload.get("source") or "") or None,
+            "loras": [x["file"] for x in loras] or None, "negative_prompt": str(opts.get("negative_prompt") or "") or None}
+    job.task = asyncio.create_task(_produce_image(job, base, req, count, meta))
     return _stream(job, 0)
 
 
-async def _produce_image(job: ChatJob, base: str, req: dict[str, Any]) -> None:
+async def _produce_image(job: ChatJob, base: str, req: dict[str, Any], count: int = 1,
+                         meta: dict[str, Any] | None = None) -> None:
     stop_ev = job.stop_ev
     ACTIVE_CHATS.add(stop_ev)
     t0 = time.perf_counter()
     stopped = False
-    got_image = False
+    got = 0
+    meta = meta or {}
 
     async def watch_stop() -> None:  # Stopp-Knopf -> Erzeugung im Bild-Server abbrechen
         await stop_ev.wait()
@@ -800,60 +888,82 @@ async def _produce_image(job: ChatJob, base: str, req: dict[str, Any]) -> None:
             pass
 
     watcher = asyncio.create_task(watch_stop())
+    seed = req.get("seed")
+    try:
+        if seed in (None, "", -1, "-1"):
+            seed = int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF
+        seed = int(seed)
+    except (TypeError, ValueError):
+        seed = int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5), trust_env=False) as client:
-            async with client.stream("POST", base + "/v1/images/stream", json=req) as r:
-                if r.status_code != 200:
-                    raw = (await r.aread()).decode("utf-8", "replace")
-                    try:
-                        err = json.loads(raw).get("error")
-                        err = err.get("message") if isinstance(err, dict) else err
-                    except (ValueError, AttributeError):
-                        err = raw
-                    job.push({"type": "error", "message": str(err or raw)[:500]})
-                    return
-                async for line in r.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    try:
-                        ev = json.loads(line[5:])
-                    except ValueError:
-                        continue
-                    typ = ev.get("type")
-                    if typ == "progress":
-                        job.push({"type": "progress", "step": ev.get("step"), "total": ev.get("total"),
-                                  "stage": ev.get("stage") or ""})
-                    elif typ == "image":
-                        IMAGES_DIR.mkdir(parents=True, exist_ok=True)
-                        name = f"{job.id}.png"
-                        (IMAGES_DIR / name).write_bytes(base64.b64decode(ev.get("png") or ""))
-                        got_image = True
-                        job.push({"type": "image", "url": f"/api/images/{name}",
-                                  "width": ev.get("width"), "height": ev.get("height"), "steps": ev.get("steps"),
-                                  "seed": ev.get("seed"), "guidance": ev.get("guidance"),
-                                  "seconds": ev.get("seconds"), "prompt": req["prompt"],
-                                  "image_to_image": bool(req.get("image"))})
-                    elif typ == "video":
-                        IMAGES_DIR.mkdir(parents=True, exist_ok=True)
-                        ext = str(ev.get("format") or "webm").lower()
-                        ext = ext if ext in MEDIA_TYPES and ext != "png" else "webm"
-                        name = f"{job.id}.{ext}"
-                        (IMAGES_DIR / name).write_bytes(base64.b64decode(ev.get("data") or ""))
-                        got_image = True
-                        job.push({"type": "video", "url": f"/api/images/{name}", "mime": MEDIA_TYPES[ext],
-                                  "width": ev.get("width"), "height": ev.get("height"), "steps": ev.get("steps"),
-                                  "seed": ev.get("seed"), "guidance": ev.get("guidance"), "fps": ev.get("fps"),
-                                  "frames": ev.get("frames"), "seconds": ev.get("seconds"), "prompt": req["prompt"],
-                                  "image_to_image": bool(req.get("image"))})
-                    elif typ == "error":
-                        job.push({"type": "error", "message": _friendly_image_error(str(ev.get("message") or ""))})
+            for idx in range(count):
+                if stop_ev.is_set():
+                    stopped = True
+                    break
+                one = dict(req, seed=seed + idx)  # Varianten: gleiche Beschreibung, anderer Seed
+                done_one = False
+                async with client.stream("POST", base + "/v1/images/stream", json=one) as r:
+                    if r.status_code != 200:
+                        raw = (await r.aread()).decode("utf-8", "replace")
+                        try:
+                            err = json.loads(raw).get("error")
+                            err = err.get("message") if isinstance(err, dict) else err
+                        except (ValueError, AttributeError):
+                            err = raw
+                        job.push({"type": "error", "message": str(err or raw)[:500]})
                         return
-                    elif typ == "done":
-                        stopped = bool(ev.get("stopped")) or stop_ev.is_set()
-                        break
-        job.push({"type": "done", "stopped": stopped and not got_image,
+                    async for line in r.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        try:
+                            ev = json.loads(line[5:])
+                        except ValueError:
+                            continue
+                        typ = ev.get("type")
+                        if typ == "progress":
+                            stage = ev.get("stage") or ""
+                            if count > 1:
+                                stage = (f"Bild {idx + 1} von {count}" + (f" · {stage}" if stage else ""))
+                            job.push({"type": "progress", "step": ev.get("step"), "total": ev.get("total"),
+                                      "stage": stage})
+                        elif typ in ("image", "video"):
+                            IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+                            if typ == "image":
+                                name = f"{job.id}.png" if idx == 0 else f"{job.id}-{idx + 1}.png"
+                                data = ev.get("png") or ""
+                            else:
+                                ext = str(ev.get("format") or "webm").lower()
+                                ext = ext if ext in MEDIA_TYPES and ext != "png" else "webm"
+                                name = f"{job.id}.{ext}" if idx == 0 else f"{job.id}-{idx + 1}.{ext}"
+                                data = ev.get("data") or ""
+                            (IMAGES_DIR / name).write_bytes(base64.b64decode(data))
+                            got += 1
+                            info = {"width": ev.get("width"), "height": ev.get("height"), "steps": ev.get("steps"),
+                                    "seed": ev.get("seed"), "guidance": ev.get("guidance"),
+                                    "seconds": ev.get("seconds")}
+                            if typ == "video":
+                                info.update(fps=ev.get("fps"), frames=ev.get("frames"))
+                            gallery.write_meta(name, {**meta, **info, "video": typ == "video",
+                                                      "image_to_image": bool(req.get("image"))})
+                            out = {"type": typ, "url": f"/api/images/{name}", **info, "prompt": meta.get("prompt"),
+                                   "image_to_image": bool(req.get("image")), "index": idx, "count": count}
+                            if typ == "video":
+                                out["mime"] = MEDIA_TYPES.get(name.rsplit(".", 1)[1], "video/webm")
+                            job.push(out)
+                        elif typ == "error":
+                            job.push({"type": "error", "message": _friendly_image_error(str(ev.get("message") or ""))})
+                            return
+                        elif typ == "done":
+                            done_one = True
+                            if ev.get("stopped") or stop_ev.is_set():
+                                stopped = True
+                            break
+                if stopped or not done_one:
+                    break
+        job.push({"type": "done", "stopped": stopped and not got,
                   "stats": {"tokens": 0, "ttft": None, "tps": None, "total": time.perf_counter() - t0,
-                            "image": got_image}})
+                            "image": bool(got)}})
     except httpx.HTTPError as exc:
         log.warning("Verbindung zum Bild-Server verloren: %s", exc)
         job.push({"type": "error", "message": "Verbindung zum Bildmodell verloren. Ist das Modell noch geladen?"})
@@ -878,30 +988,288 @@ def _friendly_image_error(msg: str) -> str:
     if "out of memory" in low or "bad_alloc" in low or "failed to allocate" in low or "outofdevicememory" in low:
         return ("Nicht genug Speicher. Kleinere Bildgrösse (bzw. kürzeres Video) wählen oder ein anderes Modell "
                 "entladen.")
-    if "startbild" in low:
+    if "startbild" in low or "controlnet" in low or "neu malen" in low or "lora" in low:
         return msg
     return "Erzeugen fehlgeschlagen: " + msg[:400]
 
 
+@app.get("/api/images/styles")
+def image_styles() -> dict[str, Any]:
+    return {"styles": [{"id": k, "label": v["label"]} for k, v in IMAGE_STYLES.items()]}
+
+
+@app.get("/api/images/thumb/{name}")
+def image_thumb(name: str) -> Any:
+    from fastapi.responses import FileResponse
+    p = gallery.thumb(name)
+    if not p:
+        raise HTTPException(404, "Kein Vorschaubild.")
+    return FileResponse(p, media_type="image/webp", headers={"Cache-Control": "max-age=86400"})
+
+
 @app.get("/api/images/{name}")
-def get_image(name: str) -> Any:
+def get_image(name: str, download: int = 0) -> Any:
     from fastapi.responses import FileResponse
     if not IMAGE_NAME_RE.match(name) or not (IMAGES_DIR / name).is_file():
         raise HTTPException(404, "Bild nicht gefunden (gelöscht?).")
-    return FileResponse(IMAGES_DIR / name, media_type=MEDIA_TYPES[name.rsplit(".", 1)[1]],
-                        headers={"Cache-Control": "max-age=86400"})
+    headers = {"Cache-Control": "max-age=86400"}
+    if download:
+        headers["Content-Disposition"] = f"attachment; filename=\"localai-{name}\""
+    return FileResponse(IMAGES_DIR / name, media_type=MEDIA_TYPES[name.rsplit(".", 1)[1]], headers=headers)
 
 
 @app.post("/api/images/delete")
 def delete_images(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     """Erzeugte Bilder löschen (z. B. wenn der Chat gelöscht wird): {"names": ["<job>.png", ...]}."""
-    n = 0
-    for name in payload.get("names") or []:
-        name = str(name).rsplit("/", 1)[-1]
-        if IMAGE_NAME_RE.match(name) and (IMAGES_DIR / name).is_file():
-            (IMAGES_DIR / name).unlink(missing_ok=True)
-            n += 1
-    return {"ok": True, "deleted": n}
+    return {"ok": True, "deleted": gallery.delete([str(n) for n in payload.get("names") or []])}
+
+
+@app.get("/api/gallery")
+def gallery_list(q: str = "", kind: str = "", offset: int = 0, limit: int = 60) -> dict[str, Any]:
+    return gallery.items(q.strip()[:200], kind, max(0, offset), max(1, min(200, limit)))
+
+
+@app.post("/api/images/generate")
+async def images_generate(payload: dict[str, Any] = Body(...)) -> Any:
+    """Bild ausserhalb des Chats erzeugen (Werkzeuge: Neumalen, Erweitern, Skizze, Pose, Animieren, Variante).
+    Antwortet wie der Chat mit Server-Sent Events; Ergebnisse landen in der Galerie."""
+    kind = str(payload.get("kind") or "generated")
+    want_video = True if kind == "animate" else (None if kind == "generated" else False)
+    eng = _image_engine(str(payload.get("model_id") or "") or None, want_video)
+    if kind == "animate" and not eng:
+        raise HTTPException(409, "Zum Animieren bitte zuerst ein Videomodell laden, das Bilder als Start nimmt "
+                                 "(z. B. Wan 2.1 Bild → Video oder Wan 2.2 TI2V).")
+    if not eng:
+        raise HTTPException(409, "Kein Bildmodell geladen. Bitte unter „Modelle“ ein Bildmodell laden "
+                                 "(z. B. SD-Turbo).")
+    base = eng.base_url()
+    if not base:
+        raise HTTPException(409, "Das Bildmodell wird noch geladen – bitte kurz warten.")
+    ctype = str(payload.get("control_type") or "")
+    if ctype and payload.get("control"):
+        if eng.state.get("format") != "gguf" or eng.state.get("sd_family") != "sd":
+            raise HTTPException(409, "Skizze/Pose mit ControlNet braucht ein Stable-Diffusion-1.5-Modell im "
+                                     "GGUF-Format (z. B. „stable-diffusion-v1-5“ aus dem Hub).")
+        cn = CONTROLNETS.get(ctype)
+        if not cn:
+            raise HTTPException(400, "Unbekannte Steuerung.")
+        path = imgtools.TOOLS_DIR.parent / "controlnet" / cn["repo"].replace("/", "--") / cn["file"]
+        if not path.is_file():
+            raise HTTPException(409, f"Das ControlNet „{cn['label']}“ fehlt noch – bitte zuerst herunterladen.")
+        if eng.state.get("controlnet") != str(path):  # Bildmodell mit diesem ControlNet neu starten
+            m = models.get(eng.state["model_id"])
+            if not m:
+                raise HTTPException(409, "Bildmodell nicht gefunden.")
+            manager.load({**m, "controlnet": str(path)}, eng.state.get("device") or "CPU", 4096)
+            for _ in range(600):
+                await asyncio.sleep(0.5)
+                if eng.state.get("state") == "ready" and eng.base_url():
+                    break
+                if eng.state.get("state") == "error":
+                    raise HTTPException(500, eng.state.get("error") or "Neustart fehlgeschlagen.")
+            base = eng.base_url()
+            if not base:
+                raise HTTPException(409, "Das Bildmodell startet noch – bitte gleich nochmals versuchen.")
+    elif payload.get("control"):
+        payload = {k: v for k, v in payload.items() if k != "control"}
+    eng.last_used = time.time()
+    return _start_image_job(eng, base, payload)
+
+
+ENHANCE_PROMPT = ("You turn short image ideas (often German) into one rich English prompt for an image generator: "
+                  "one line of 25-60 words, comma separated phrases about the subject, setting, lighting, colors and "
+                  "mood. Keep every detail the user gave. Never use labels like 'Subject:', no explanations, no quotes.")
+ENHANCE_EXAMPLE = [{"role": "user", "content": "Katze auf dem Sofa"},
+                   {"role": "assistant", "content": "a fluffy ginger cat curled up on a green velvet sofa, cozy living "
+                    "room, warm afternoon sunlight through the window, soft shadows, shallow depth of field, calm and "
+                    "peaceful mood, highly detailed photo"}]
+
+
+@app.post("/api/images/enhance")
+async def images_enhance(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Prompt-Verbesserer: kurze (deutsche) Idee -> ausführliche englische Bildbeschreibung (mit dem Chatmodell)."""
+    text = str(payload.get("prompt") or "").strip()[:1000]
+    if not text:
+        raise HTTPException(400, "Bitte zuerst kurz beschreiben, was auf dem Bild sein soll.")
+    cands = [e for e in manager.list() if e.state.get("kind") == "chat" and e.base_url()]
+    cands.sort(key=lambda e: -(e.last_used or 0))
+    if not cands:
+        raise HTTPException(409, "Für den Prompt-Verbesserer muss zusätzlich ein Chatmodell geladen sein.")
+    eng = cands[0]
+    try:
+        out = await complete_text(eng.base_url(), [{"role": "system", "content": ENHANCE_PROMPT}, *ENHANCE_EXAMPLE,
+                                                   {"role": "user", "content": text}], eng.state,
+                                  max_tokens=160, temperature=0.7, timeout=120)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(502, f"Das Chatmodell hat nicht geantwortet: {exc}") from exc
+    out = out.strip().strip("\"'„“").replace("\n", " ")
+    out = re.sub(r"^(prompt|image prompt)\s*:\s*", "", out, flags=re.I).strip()
+    out = re.sub(r"\b(subject|setting|composition|lighting|colou?rs|mood|style)\s*:\s*", "", out, flags=re.I)
+    out = re.sub(r"\s{2,}", ", ", out).strip(" ,")
+    if len(out) < 8:
+        raise HTTPException(502, "Das Chatmodell hat keine brauchbare Beschreibung geliefert.")
+    return {"prompt": out[:1500], "model": eng.state.get("model_name")}
+
+
+# --------------------------------------------------------------------------- Bild- und Videowerkzeuge
+CONTROLNETS: dict[str, dict[str, Any]] = {
+    "scribble": {"label": "Skizze (Scribble)", "repo": "comfyanonymous/ControlNet-v1-1_fp16_safetensors",
+                 "file": "control_v11p_sd15_scribble_fp16.safetensors", "size": 722601100},
+    "openpose": {"label": "Pose (OpenPose)", "repo": "comfyanonymous/ControlNet-v1-1_fp16_safetensors",
+                 "file": "control_v11p_sd15_openpose_fp16.safetensors", "size": 722601100},
+}
+
+
+def _cn_path(cid: str) -> Path:
+    cn = CONTROLNETS[cid]
+    return imgtools.TOOLS_DIR.parent / "controlnet" / cn["repo"].replace("/", "--") / cn["file"]
+
+
+def _loras() -> list[dict[str, Any]]:
+    out = []
+    root = runner.LORA_DIR
+    if root.is_dir():
+        for f in sorted(root.rglob("*")):
+            if f.is_file() and f.suffix.lower() in (".safetensors", ".ckpt", ".gguf") and ".cache" not in f.parts:
+                rel = f.relative_to(root).as_posix()
+                out.append({"file": rel, "name": f.stem, "size": f.stat().st_size,
+                            "folder": rel.split("/", 1)[0] if "/" in rel else ""})
+    return out
+
+
+@app.get("/api/tools")
+def tools_status() -> dict[str, Any]:
+    img_eng = _image_engine(None, False)
+    vid_eng = _image_engine(None, True)
+
+    def eng_info(e: Any) -> dict[str, Any] | None:
+        if not e:
+            return None
+        return {"model_id": e.state.get("model_id"), "name": e.state.get("model_name"), "state": e.state.get("state"),
+                "format": e.state.get("format"), "family": e.state.get("sd_family"),
+                "controlnet": bool(e.state.get("controlnet"))}
+
+    jobs = [d for d in (hf.downloads.list()) if d.get("kind") in ("tool", "lora", "controlnet")
+            and d.get("state") in ("queued", "running", "paused", "error")]
+    return {"tools": imgtools.tool_status(), "device": config.load().get("tools_device") or "AUTO",
+            "devices": imgtools.available_devices(), "ffmpeg": bool(media.ffmpeg_exe()),
+            "controlnets": {k: {"label": v["label"], "ready": _cn_path(k).is_file(), "size": v["size"]}
+                            for k, v in CONTROLNETS.items()},
+            "loras": _loras(), "image_engine": eng_info(img_eng), "video_engine": eng_info(vid_eng),
+            "downloads": jobs, "chat_engine": any(e.state.get("kind") == "chat" and e.base_url() for e in manager.list())}
+
+
+@app.post("/api/tools/install")
+def tools_install(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Modelle für ein Werkzeug herunterladen (über die normale Download-Warteschlange)."""
+    tool = str(payload.get("tool") or "")
+    added = []
+    if tool in CONTROLNETS:
+        cn = CONTROLNETS[tool]
+        if not _cn_path(tool).is_file():
+            try:
+                added.append(hf.downloads.add(cn["repo"], "controlnet", [cn["file"]], f"ControlNet {cn['label']}",
+                                              cn["size"]))
+            except hf.HFError as exc:
+                if exc.status != 409:
+                    raise HTTPException(exc.status, str(exc)) from exc
+        return {"ok": True, "jobs": added}
+    if tool not in imgtools.TOOLS:
+        raise HTTPException(400, "Unbekanntes Werkzeug.")
+    for repo, files, size in imgtools.missing_downloads(tool):
+        try:
+            added.append(hf.downloads.add(repo, "tool", files, f"Werkzeug: {imgtools.TOOLS[tool]['label']}", size))
+        except hf.HFError as exc:
+            if exc.status != 409:
+                raise HTTPException(exc.status, str(exc)) from exc
+    return {"ok": True, "jobs": added}
+
+
+@app.post("/api/tools/device")
+def tools_device(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    dev = str(payload.get("device") or "AUTO").upper()
+    if dev not in ("AUTO", "CPU", "GPU"):
+        raise HTTPException(400, "Ungültiges Gerät.")
+    config.save({"tools_device": dev})
+    imgtools.set_device(dev)
+    return {"ok": True, "device": dev}
+
+
+@app.post("/api/tools/run")
+def tools_run(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    tool = str(payload.get("tool") or "")
+    opts = payload.get("opts") if isinstance(payload.get("opts"), dict) else {}
+    try:
+        return tooljobs.submit(tool, payload, opts)
+    except LookupError as exc:
+        need = str(exc.args[0]) if exc.args else tool
+        raise HTTPException(409, f"Für „{imgtools.TOOLS.get(need, {}).get('label', tool)}“ fehlen noch die Modelle – "
+                                 "bitte zuerst herunterladen.") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/tools/jobs/{jid}")
+def tools_job(jid: str) -> dict[str, Any]:
+    j = tooljobs.get(jid)
+    if not j:
+        raise HTTPException(404, "Auftrag nicht gefunden.")
+    return j
+
+
+@app.post("/api/tools/jobs/{jid}/cancel")
+def tools_job_cancel(jid: str) -> dict[str, Any]:
+    return {"ok": tooljobs.cancel(jid)}
+
+
+@app.post("/api/loras/download")
+def loras_download(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """LoRA von Hugging Face laden: Link oder „besitzer/repo“ (+ optional Datei)."""
+    text = str(payload.get("link") or "").strip()
+    m = re.search(r"huggingface\.co/([\w.\-]+/[\w.\-]+)(?:/(?:blob|resolve)/[^/]+/(.+?))?(?:\?.*)?$", text)
+    repo, file = (m.group(1), m.group(2)) if m else (text, str(payload.get("file") or ""))
+    if not hf.REPO_RE.match(repo or ""):
+        raise HTTPException(400, "Bitte einen Hugging-Face-Link zu einer LoRA-Datei (.safetensors) eingeben.")
+    try:
+        tree = hf._tree(repo)  # noqa: SLF001
+    except hf.HFError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    cands = [f for f in tree if f.get("type") == "file" and str(f.get("path", "")).lower().endswith(".safetensors")]
+    if file:
+        cands = [f for f in cands if f["path"] == file]
+    if not cands:
+        raise HTTPException(404, "In diesem Repository wurde keine LoRA-Datei (.safetensors) gefunden.")
+    if len(cands) > 1 and not file:
+        cands.sort(key=lambda f: int(f.get("size") or 0))
+        big = [f for f in cands if int(f.get("size") or 0) > 1.5e9]
+        if len(big) == len(cands):
+            raise HTTPException(400, "Das sieht nach einem ganzen Modell aus, nicht nach einer LoRA.")
+        cands = [c for c in cands if c not in big][:1]
+    f = cands[0]
+    if int(f.get("size") or 0) > 2.5e9:
+        raise HTTPException(400, "Die Datei ist zu gross für eine LoRA.")
+    try:
+        job = hf.downloads.add(repo, "lora", [f["path"]], f"LoRA: {Path(f['path']).stem}", int(f.get("size") or 0))
+    except hf.HFError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    return {"ok": True, "job": job}
+
+
+@app.post("/api/loras/delete")
+def loras_delete(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    rel = str(payload.get("file") or "")
+    root = runner.LORA_DIR.resolve()
+    p = (root / rel).resolve()
+    if not rel or root not in p.parents or not p.is_file():
+        raise HTTPException(404, "LoRA nicht gefunden.")
+    p.unlink()
+    d = p.parent
+    while d != root and d.is_dir() and not any(x for x in d.rglob("*") if x.is_file() and x.name != models.META_FILE):
+        shutil.rmtree(d, ignore_errors=True)
+        d = d.parent
+    return {"ok": True}
 
 
 # --------------------------------------------------------------------------- Dateien im Chat
@@ -917,7 +1285,353 @@ async def files_extract(request: Request, name: str = Query("datei.txt")) -> dic
     try:
         return await asyncio.to_thread(extract.extract, name[:200], raw)
     except extract.ExtractError as exc:
+        if raw[:5] == b"%PDF-" and "kein Text" in str(exc):  # eingescanntes PDF: Texterkennung
+            if not knowledge.ocr_ready():
+                raise HTTPException(400, "Im PDF ist kein Text, nur Bilder (eingescannt). Zum Lesen braucht es die "
+                                         "Texterkennung: Einstellungen → Bilder & LoRA → „Text erkennen (OCR)“ "
+                                         "herunterladen (10 MB), dann nochmals anhängen.") from exc
+            return await asyncio.to_thread(_ocr_pdf, name[:200], raw)
         raise HTTPException(400, str(exc)) from exc
+
+
+def _ocr_pdf(name: str, raw: bytes) -> dict[str, Any]:
+    pages, n, ocr_n, _missing = knowledge._pdf_pages(raw, lambda p, s: None, threading.Event())
+    text = "\n\n".join(f"--- Seite {i} ---\n{t}" for i, t in pages).strip()
+    if not text:
+        raise HTTPException(400, "Auch mit Texterkennung wurde im PDF kein Text gefunden.")
+    from . import extract
+    trunc = len(text) > extract.MAX_CHARS
+    text = text[:extract.MAX_CHARS]
+    return {"name": name, "text": text, "chars": len(text), "pages": n, "truncated": trunc, "ocr_pages": ocr_n}
+
+
+# --------------------------------------------------------------------------- Wissen (eigene Dokumente)
+def _kn_check(fn: Any, *a: Any) -> Any:
+    try:
+        return fn(*a)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _kn_autoheal() -> None:
+    """Nach dem Herunterladen von Texterkennung oder Suchmodell: betroffene Dateien neu verarbeiten."""
+    ocr = knowledge.ocr_ready()
+    for c in knowledge.collections():
+        for d in knowledge.docs(c["id"]):
+            if ocr and d.get("ocr_missing") and d.get("state") in ("ready", "error"):
+                knowledge.reindex(c["id"], d["id"])
+    knowledge.embed_pending()
+
+
+@app.get("/api/knowledge")
+def knowledge_list() -> dict[str, Any]:
+    _kn_autoheal()
+    jobs = [d for d in hf.downloads.list() if d.get("repo") in (knowledge.EMBED_REPO, imgtools.OCR)
+            and d.get("state") in ("queued", "running", "paused", "error")]
+    return {"collections": knowledge.collections(), **knowledge.status(), "downloads": jobs}
+
+
+@app.post("/api/knowledge/collections")
+def knowledge_create(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    return knowledge.create(str(payload.get("name") or ""))
+
+
+@app.post("/api/knowledge/collections/{cid}/rename")
+def knowledge_rename(cid: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    _kn_check(knowledge.rename, cid, str(payload.get("name") or ""))
+    return {"ok": True}
+
+
+@app.delete("/api/knowledge/collections/{cid}")
+def knowledge_delete(cid: str) -> dict[str, Any]:
+    _kn_check(knowledge.remove, cid)
+    return {"ok": True}
+
+
+@app.get("/api/knowledge/collections/{cid}")
+def knowledge_docs(cid: str) -> dict[str, Any]:
+    docs = _kn_check(knowledge.docs, cid)
+    return {"id": cid, "name": knowledge.name_of(cid), "docs": docs}
+
+
+@app.post("/api/knowledge/collections/{cid}/upload")
+async def knowledge_upload(cid: str, request: Request, name: str = Query("datei.txt")) -> dict[str, Any]:
+    raw = await request.body()
+    return await asyncio.to_thread(_kn_check, knowledge.add_file, cid, name[:200], raw)
+
+
+@app.post("/api/knowledge/collections/{cid}/docs/{did}/delete")
+def knowledge_doc_delete(cid: str, did: str) -> dict[str, Any]:
+    _kn_check(knowledge.remove_doc, cid, did)
+    return {"ok": True}
+
+
+@app.post("/api/knowledge/collections/{cid}/docs/{did}/reindex")
+def knowledge_doc_reindex(cid: str, did: str) -> dict[str, Any]:
+    _kn_check(knowledge.reindex, cid, did)
+    return {"ok": True}
+
+
+@app.get("/api/knowledge/file/{cid}/{did}")
+def knowledge_file(cid: str, did: str, download: int = 0) -> Any:
+    from fastapi.responses import FileResponse
+    p = _kn_check(knowledge.file_path, cid, did)
+    if not p or not p.is_file():
+        raise HTTPException(404, "Datei nicht gefunden (gelöscht?).")
+    name = next((d["name"] for d in knowledge.docs(cid) if d["id"] == did), p.name)
+    disp = "attachment" if download else "inline"
+    return FileResponse(p, headers={"Content-Disposition": f"{disp}; filename*=UTF-8''{quote(name)}"},
+                        media_type=_kn_mime(p.suffix.lower()))
+
+
+def _kn_mime(ext: str) -> str:
+    return {".pdf": "application/pdf", ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8",
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+            ".csv": "text/plain; charset=utf-8", ".json": "text/plain; charset=utf-8"}.get(ext, "application/octet-stream")
+
+
+@app.get("/api/knowledge/text/{cid}/{did}")
+def knowledge_text(cid: str, did: str) -> dict[str, Any]:
+    """Der gelesene Text (Abschnitte) einer Datei - zum Kontrollieren, z. B. nach der Texterkennung."""
+    return {"chunks": _kn_check(knowledge.chunks_of, cid, did)}
+
+
+@app.post("/api/knowledge/search")
+async def knowledge_search(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    cids = payload.get("collections") or []
+    if not isinstance(cids, list):
+        raise HTTPException(400, "collections fehlt.")
+    k = max(1, min(20, int(payload.get("k") or 8)))
+    t0 = time.perf_counter()
+    hits = await asyncio.to_thread(knowledge.search, [str(c) for c in cids], str(payload.get("q") or ""), k)
+    return {"hits": hits, "seconds": round(time.perf_counter() - t0, 2)}
+
+
+@app.post("/api/knowledge/install")
+def knowledge_install(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    what = str(payload.get("what") or "")
+    if what == "ocr":
+        return tools_install({"tool": "ocr"})
+    if what != "embed":
+        raise HTTPException(400, "Unbekannt.")
+    miss, size = knowledge.embed_missing()
+    if not miss:
+        return {"ok": True, "jobs": []}
+    try:
+        job = hf.downloads.add(knowledge.EMBED_REPO, "tool", miss, f"Werkzeug: {knowledge.EMBED_LABEL}", size)
+    except hf.HFError as exc:
+        if exc.status != 409:
+            raise HTTPException(exc.status, str(exc)) from exc
+        job = None
+    return {"ok": True, "jobs": [job] if job else []}
+
+
+def _kn_query(messages: list[Any]) -> str:
+    """Suchtext für das Wissen: die letzte Frage - ist sie kurz (Nachfrage), dazu die vorherige."""
+    users = []
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, list):
+                c = " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+            users.append(str(c or ""))
+    if not users:
+        return ""
+    q = users[-1]
+    if len(q.split()) < 8 and len(users) > 1:
+        q = users[-2][-400:] + "\n" + q
+    return q[-2000:]
+
+
+KN_PROMPT = ("Der Nutzer hat eigene Dokumente hinterlegt. Zu seiner Frage bekommst du passende Auszüge daraus, "
+             "nummeriert mit [1], [2] usw. Beantworte die Frage in ganzen Sätzen und in der Sprache der Frage, gestützt "
+             "auf diese Auszüge - erfinde nichts dazu. Setze hinter jede Aussage die Nummer des Auszugs in eckigen "
+             "Klammern, z. B. „… drei Monate [2].“ Steht die Antwort nicht in den Auszügen, sag das ehrlich.")
+
+
+def _with_knowledge(messages: list[Any], hits: list[dict[str, Any]]) -> list[Any]:
+    """Gefundene Auszüge für das Modell einfügen (nicht im gespeicherten Chat): Anweisung in die Systemnachricht,
+    Auszüge vor die letzte Frage."""
+    parts = []
+    for n, h in enumerate(hits, 1):
+        where = h["name"] + (f", {h['unit']} {h['page']}" if h.get("page") else "")
+        parts.append(f"[{n}] {where}:\n{h['text']}")
+    block = "Auszüge aus den Dokumenten:\n\n" + "\n\n".join(parts) + "\n\n---\nFrage: "
+    msgs = [dict(m) if isinstance(m, dict) else m for m in messages]
+    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
+        msgs[0]["content"] = msgs[0]["content"].rstrip() + "\n\n" + KN_PROMPT
+    else:
+        msgs.insert(0, {"role": "system", "content": KN_PROMPT})
+    for m in reversed(msgs):
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, list):
+                c = [dict(p) for p in c]
+                tp = next((p for p in c if p.get("type") == "text"), None)
+                if tp is not None:
+                    tp["text"] = block + str(tp.get("text") or "")
+                else:
+                    c.insert(0, {"type": "text", "text": block.rstrip()})
+                m["content"] = c
+            else:
+                m["content"] = block + str(c or "")
+            break
+    return msgs
+
+
+async def _knowledge_for(payload: dict[str, Any], messages: list[Any],
+                         st: dict[str, Any]) -> tuple[list[Any], list[dict[str, Any]]]:
+    cids = payload.get("knowledge")
+    if not cids or not isinstance(cids, list):
+        return messages, []
+    ctx = int(st.get("ctx") or 4096)
+    k = 4 if ctx <= 4096 else 6 if ctx <= 8192 else 8
+    try:
+        hits = await asyncio.to_thread(knowledge.search, [str(c) for c in cids], _kn_query(messages), k)
+    except Exception:  # noqa: BLE001
+        log.exception("Wissen: Suche fehlgeschlagen")
+        return messages, []
+    if not hits:
+        return messages, []
+    srcs = [{"n": n, "file": h["name"], "page": h.get("page"), "unit": h.get("unit"), "cid": h["cid"],
+             "did": h["did"], "collection": h.get("collection"), "snippet": h["text"][:1500]}
+            for n, h in enumerate(hits, 1)]
+    return _with_knowledge(messages, hits), srcs
+
+
+# ---- Lange Dokumente zusammenfassen (in Teilen, dann zusammengeführt)
+SUM_PART = ("Du liest einen Teil eines längeren Dokuments. Schreibe auf Deutsch knappe Stichpunkte mit allen "
+            "wichtigen Aussagen, Zahlen, Beträgen, Daten, Namen, Fristen und Pflichten. Erfinde nichts. Setze hinter "
+            "jeden Punkt die Seite, z. B. (S. 4), wenn sie bekannt ist. Antworte nur mit den Stichpunkten.")
+SUM_MERGE = ("Fasse diese Stichpunkte aus mehreren Teilen eines Dokuments zu einer kürzeren Liste zusammen. "
+             "Behalte wichtige Zahlen, Daten, Namen und Seitenangaben. Antworte nur mit den Stichpunkten, auf Deutsch.")
+SUM_FINAL = {
+    "kurz": "Schreibe eine kurze Zusammenfassung auf Deutsch: höchstens 6 Sätze, nur das Wichtigste.",
+    "normal": ("Schreibe eine übersichtliche Zusammenfassung auf Deutsch: zuerst 2-3 Sätze Überblick, dann die "
+               "wichtigsten Punkte als Liste unter wenigen passenden Zwischenüberschriften. Nur das Wesentliche, "
+               "insgesamt höchstens etwa 350 Wörter. Wichtige Zahlen, Daten und Fristen fett. Seitenangaben (S. N) "
+               "beibehalten."),
+    "lang": ("Schreibe eine ausführliche, gegliederte Zusammenfassung auf Deutsch mit Zwischenüberschriften für "
+             "jedes Thema, allen wichtigen Zahlen, Daten, Fristen und Pflichten (fett) und Seitenangaben (S. N), "
+             "höchstens etwa 1000 Wörter. Am Schluss ein Abschnitt „Wichtig zu beachten“."),
+}
+
+
+async def _until_stop(job: ChatJob, coro: Any) -> Any:
+    """Wartet auf coro - bricht ab, sobald der Nutzer stoppt."""
+    task = asyncio.ensure_future(coro)
+    stop = asyncio.ensure_future(job.stop_ev.wait())
+    try:
+        done, _ = await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            return task.result()
+        task.cancel()
+        raise asyncio.CancelledError()
+    finally:
+        stop.cancel()
+
+
+async def _produce_summary(job: ChatJob, base: str, st: dict[str, Any], name: str, chunks: list[dict[str, Any]],
+                           detail: str) -> None:
+    t0 = time.perf_counter()
+    try:
+        ctx = int(st.get("ctx") or 4096)
+        budget = max(2500, int((ctx - 1200) * 2.6))
+        pieces = [(f"[S. {c['p']}] " if c.get("p") else "") + c["t"] for c in chunks]
+        full = "\n\n".join(pieces)
+        if len(full) <= budget:
+            notes = full
+        else:
+            parts: list[str] = []
+            cur = ""
+            for p in pieces:
+                if cur and len(cur) + len(p) > budget:
+                    parts.append(cur)
+                    cur = ""
+                cur = (cur + "\n\n" + p) if cur else p
+            if cur:
+                parts.append(cur)
+            outs = []
+            for i, part in enumerate(parts, 1):
+                job.push({"type": "progress", "step": i - 1, "total": len(parts) + 1,
+                          "stage": f"Teil {i} von {len(parts)} wird gelesen …"})
+                outs.append(await _until_stop(job, complete_text(
+                    base, [{"role": "system", "content": SUM_PART}, {"role": "user", "content": part}], st,
+                    max_tokens=600, temperature=0.2, timeout=900)))
+            notes = "\n".join(outs)
+            rnd = 0
+            while len(notes) > budget and rnd < 4:  # Notizen selbst zu lang: nochmals zusammenfassen
+                rnd += 1
+                groups, cur = [], ""
+                for line in notes.splitlines():
+                    if cur and len(cur) + len(line) > budget:
+                        groups.append(cur)
+                        cur = ""
+                    cur += line + "\n"
+                if cur:
+                    groups.append(cur)
+                outs = []
+                for i, g in enumerate(groups, 1):
+                    job.push({"type": "progress", "step": len(parts), "total": len(parts) + 1,
+                              "stage": f"Notizen zusammenführen ({i} von {len(groups)}) …"})
+                    outs.append(await _until_stop(job, complete_text(
+                        base, [{"role": "system", "content": SUM_MERGE}, {"role": "user", "content": g}], st,
+                        max_tokens=700, temperature=0.2, timeout=900)))
+                notes = "\n".join(outs)
+            notes = notes[:budget]
+        job.push({"type": "progress", "step": 1, "total": 1, "stage": "Zusammenfassung wird geschrieben …"})
+    except asyncio.CancelledError:
+        job.push({"type": "done", "stopped": True, "stats": {"tokens": 0, "ttft": None, "tps": None,
+                                                             "total": time.perf_counter() - t0}})
+        job.finish()
+        return
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Zusammenfassung")
+        msg = str(exc)
+        if isinstance(exc, httpx.HTTPError):
+            msg = "Das Modell hat nicht geantwortet (zu langer Text oder Modell entladen?)."
+        job.push({"type": "error", "message": f"Zusammenfassung fehlgeschlagen: {msg}"})
+        job.finish()
+        return
+    body: dict[str, Any] = {"messages": [
+        {"role": "system", "content": SUM_FINAL.get(detail, SUM_FINAL["normal"])},
+        {"role": "user", "content": f"Dokument: {name}\n\n{notes}"}],
+        "stream": True, "stream_options": {"include_usage": True}, "temperature": 0.3,
+        "max_tokens": {"kurz": 500, "normal": 1500, "lang": 3500}.get(detail, 1500)}
+    body.update(thinking_params("off", st))
+    await _produce(job, base, body, st.get("format") or "")
+
+
+@app.post("/api/knowledge/summarize")
+async def knowledge_summarize(payload: dict[str, Any] = Body(...)) -> Any:
+    cid, did = str(payload.get("cid") or ""), str(payload.get("did") or "")
+    d = next((x for x in _kn_check(knowledge.docs, cid) if x["id"] == did), None)
+    if not d:
+        raise HTTPException(404, "Datei nicht gefunden.")
+    chunks = knowledge.chunks_of(cid, did)
+    if not chunks:
+        raise HTTPException(409, "Die Datei ist noch nicht eingelesen oder enthält keinen Text.")
+    eng = manager.get(str(payload.get("model_id") or "") or None, chat_only=True)
+    base = eng.base_url() if eng else None
+    if not eng or not base or eng.state.get("kind") == "image":
+        raise HTTPException(409, "Zum Zusammenfassen bitte zuerst ein Chatmodell laden.")
+    eng.last_used = time.time()
+    jid = str(payload.get("job_id") or "")
+    if not JOB_ID_RE.match(jid):
+        jid = uuid.uuid4().hex[:16]
+    if jid in CHAT_JOBS:
+        return _stream(CHAT_JOBS[jid], 0)
+    _prune_chat_jobs()
+    ms = eng.state
+    job = ChatJob(jid, str(payload.get("chat_id") or ""),
+                  {"id": ms.get("model_id"), "device": ms.get("device"), "ssd": bool(ms.get("ssd")),
+                   "name": ms.get("model_name"), "base": base, "format": ms.get("format")})
+    CHAT_JOBS[jid] = job
+    job.push({"type": "sources", "sources": [{"n": 1, "file": d["name"], "cid": cid, "did": did, "page": None,
+                                              "collection": knowledge.name_of(cid)}]})
+    detail = str(payload.get("detail") or "normal")
+    job.task = asyncio.create_task(_produce_summary(job, base, ms, d["name"], chunks, detail))
+    return _stream(job, 0)
 
 
 # ---- Chats (auf dem Server gespeichert, für alle Geräte gleich) ----

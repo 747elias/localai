@@ -33,6 +33,8 @@
   <nav class="rail" id="tabs" aria-label="Hauptnavigation">
     <div class="rail-brand"><span class="logo" title="LocalAI">AI</span></div>
     <a href="#chat" data-tab="chat" title="Chat"><svg class="ic"><use href="#i-message-square"/></svg><span>Chat</span></a>
+    <a href="#knowledge" data-tab="knowledge" title="Wissen: eigene Dokumente durchsuchen und befragen"><svg class="ic"><use href="#i-library-big"/></svg><span>Wissen</span></a>
+    <a href="#images" data-tab="images" data-also="tools" title="Bilder: Galerie und Werkzeuge"><svg class="ic"><use href="#i-images"/></svg><span>Bilder</span></a>
     <a href="#models" data-tab="models" data-also="hub" title="Modelle"><svg class="ic"><use href="#i-boxes"/></svg><span>Modelle</span><span class="badge hidden" id="dlBadge">0</span></a>
     <a href="#settings" data-tab="settings" title="Einstellungen"><svg class="ic"><use href="#i-settings"/></svg><span>Einstellungen</span></a>
     <div class="rail-spacer"></div>
@@ -62,6 +64,46 @@
 
     <main>
       <!-- ====================== Meine Modelle ====================== -->
+      <!-- ====================== Wissen ====================== -->
+      <section id="tab-knowledge" class="tab hidden">
+        <div class="kn-layout">
+          <aside class="kn-side panel">
+            <div class="kn-side-head"><b>Sammlungen</b><button class="btn sm primary" id="knNew" type="button"><svg class="ic sm"><use href="#i-folder-plus"/></svg>Neu</button></div>
+            <div id="knColList" class="kn-col-list"></div>
+            <div id="knModelBox" class="kn-model"></div>
+          </aside>
+          <div class="kn-main" id="knMain"></div>
+        </div>
+      </section>
+
+      <!-- ====================== Bilder: Galerie ====================== -->
+      <section id="tab-images" class="tab hidden">
+        <div class="page-head">
+          <div class="segmented"><a href="#images" class="active"><svg class="ic sm"><use href="#i-images"/></svg>Galerie</a><a href="#tools"><svg class="ic sm"><use href="#i-wand-sparkles"/></svg>Werkzeuge</a></div>
+          <div class="row gap wrap gal-filter">
+            <div class="search-box"><svg class="ic sm"><use href="#i-search"/></svg><input type="search" id="galSearch" placeholder="Suchen: Beschreibung, Modell …"></div>
+            <select id="galKind" title="Filter"></select>
+            <span class="muted small-text" id="galCount"></span>
+          </div>
+        </div>
+        <div class="gallery" id="galGrid"></div>
+        <div class="empty-state hidden" id="galEmpty"></div>
+        <div class="row center"><button class="btn hidden" id="galMore" type="button">Mehr laden</button></div>
+      </section>
+
+      <!-- ====================== Bilder: Werkzeuge ====================== -->
+      <section id="tab-tools" class="tab hidden">
+        <div class="page-head">
+          <div class="segmented"><a href="#images"><svg class="ic sm"><use href="#i-images"/></svg>Galerie</a><a href="#tools" class="active"><svg class="ic sm"><use href="#i-wand-sparkles"/></svg>Werkzeuge</a></div>
+        </div>
+        <div id="toolHome">
+          <div class="tool-grid" id="toolGrid"></div>
+          <p class="small-text muted tool-foot"><svg class="ic sm"><use href="#i-info"/></svg> Hochskalieren, Gesichter, Freistellen und Texterkennung laufen ohne Bildmodell (einmaliger Download kleiner Zusatzmodelle).
+            Neumalen, Erweitern, Varianten, Skizze und Pose brauchen ein geladenes Bildmodell, Animieren ein Videomodell. Alle Ergebnisse landen in der Galerie.</p>
+        </div>
+        <div id="toolWork" class="hidden"></div>
+      </section>
+
       <section id="tab-models" class="tab hidden">
         <div class="page-head">
           <div>
@@ -264,6 +306,10 @@
               <div id="imgOpts" class="img-opts hidden">
                 <span class="img-opts-title" id="imgOptsTitle">Bild erzeugen</span>
                 <label>Grösse <select id="imgSize"></select></label>
+                <label title="Stil-Vorlage: wird an die Beschreibung angehängt">Stil <select id="imgStyle"><option value="">Kein Stil</option></select></label>
+                <label title="Mehrere Varianten auf einmal (gleiche Beschreibung, verschiedene Seeds)">Anzahl <select id="imgCount"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></label>
+                <label id="imgLoraWrap" class="hidden" title="LoRA: Stil-/Figuren-Erweiterung (Einstellungen → Bilder &amp; LoRA)">LoRA <select id="imgLora"><option value="">keine</option></select>
+                  <input type="number" id="imgLoraW" min="-2" max="2" step="0.1" value="0.8" title="Stärke der LoRA"></label>
                 <label title="Mehr Schritte = mehr Details, aber langsamer. Leer = Standard des Modells">Schritte
                   <input type="number" id="imgSteps" min="1" max="150" step="1"></label>
                 <label title="Gleicher Seed + gleiche Beschreibung = gleiches Bild. Leer = jedes Mal ein neues Bild">Seed
@@ -276,12 +322,15 @@
                   <input type="range" id="imgStrength" min="0.1" max="1" step="0.05" value="0.6"></label>
                 <span class="small-text" title="Bildmodelle wurden fast nur mit englischen Beschreibungen trainiert"><svg class="ic sm"><use href="#i-info"/></svg> Englische Beschreibungen funktionieren meist besser</span>
               </div>
+              <div id="knBar" class="kn-bar hidden"></div>
               <div class="composer-box">
                 <div class="composer-row">
                   <label class="btn icon hidden" id="attachBtn" title="Datei oder Bild anhängen">
                     <svg class="ic"><use href="#i-paperclip"/></svg><input type="file" id="attachInput" multiple hidden>
                   </label>
+                  <button class="btn icon" id="knBtn" type="button" title="Wissen: Antworten aus eigenen Dokumenten (mit Quellenangabe)"><svg class="ic"><use href="#i-library-big"/></svg></button>
                   <button class="btn icon" id="micBtn" type="button" title="Spracheingabe: klicken, sprechen, nochmals klicken (lokale Spracherkennung)"><svg class="ic"><use href="#i-mic"/></svg></button>
+                  <button class="btn icon hidden" id="enhanceBtn" type="button" title="Beschreibung verbessern: kurze Idee → ausführliche englische Bildbeschreibung (braucht zusätzlich ein geladenes Chatmodell)"><svg class="ic"><use href="#i-sparkles"/></svg></button>
                   <textarea id="input" rows="1" placeholder="Nachricht eingeben … (Enter = senden, Shift+Enter = neue Zeile)"></textarea>
                   <button class="btn primary" id="sendBtn" type="submit" title="Senden"><svg class="ic"><use href="#i-send-horizontal"/></svg><span class="hide-mobile">Senden</span></button>
                   <button class="btn danger hidden" id="stopGenBtn" type="button" title="Antwort stoppen"><svg class="ic"><use href="#i-square"/></svg><span class="hide-mobile">Stopp</span></button>
@@ -302,6 +351,7 @@
             <a href="#settings" data-sec="asstPanel"><svg class="ic"><use href="#i-bot"/></svg>Assistenten</a>
             <a href="#settings" data-sec="memPanel"><svg class="ic"><use href="#i-brain"/></svg>Gedächtnis</a>
             <a href="#settings" data-sec="voicePanel"><svg class="ic"><use href="#i-mic"/></svg>Spracheingabe</a>
+            <a href="#settings" data-sec="imgPanel"><svg class="ic"><use href="#i-images"/></svg>Bilder &amp; LoRA</a>
             <a href="#settings" data-sec="setStorage"><svg class="ic"><use href="#i-hard-drive"/></svg>Speicher &amp; Konto</a>
             <a href="#settings" data-sec="setDiag"><svg class="ic"><use href="#i-gauge"/></svg>Diagnose &amp; Log</a>
           </nav>
@@ -414,6 +464,18 @@
               <div id="voiceLast" class="small-text muted"></div>
             </div>
 
+            <div class="panel" id="imgPanel">
+              <h3><svg class="ic"><use href="#i-images"/></svg>Bilder &amp; LoRA</h3>
+              <div class="setting-row"><div><b>Gerät für Bildwerkzeuge</b><div class="muted small-text">Hochskalieren, Gesichter, Freistellen, Texterkennung. „Automatisch“ nimmt die Grafik (Intel Arc), wenn vorhanden.</div></div>
+                <select id="toolsDevice"><option value="AUTO">Automatisch</option><option value="GPU">Grafik (GPU)</option><option value="CPU">Prozessor (CPU)</option></select></div>
+              <div class="setting-row col"><div><b>Werkzeug-Modelle</b><div class="muted small-text">Werden beim ersten Gebrauch geladen und liegen in models\tools.</div></div>
+                <div id="toolModels" class="list-compact"></div></div>
+              <div class="setting-row col"><div><b>LoRA (Stil- und Figuren-Erweiterungen für Bildmodelle)</b>
+                <div class="muted small-text">LoRA-Dateien (.safetensors) passen nur zur Modellfamilie, für die sie gemacht wurden (z. B. SD 1.5, SDXL, FLUX). Im Chat unter den Bild-Optionen auswählen.</div></div>
+                <form class="search-row" id="loraForm"><input type="text" id="loraLink" placeholder="Hugging-Face-Link zur LoRA-Datei oder besitzer/repo"><button class="btn" type="submit"><svg class="ic sm"><use href="#i-cloud-download"/></svg>Laden</button></form>
+                <div id="loraList" class="list-compact"></div></div>
+            </div>
+
             <div class="grid2" id="setStorage">
               <div class="panel">
                 <h3><svg class="ic"><use href="#i-hard-drive"/></svg>Speicher &amp; Cache</h3>
@@ -503,5 +565,7 @@
 
 <script src="markdown.js"></script>
 <script src="app.js"></script>
+<script src="images.js"></script>
+<script src="knowledge.js"></script>
 </body>
 </html>

@@ -78,7 +78,7 @@
   function confirmBox(msg) { return window.confirm(msg); }
 
   // ------------------------------------------------------------------ Tabs / Navigation
-  const TABS = { chat: "Chat", models: "Meine Modelle", hub: "Modelle finden", settings: "Einstellungen" };
+  const TABS = { chat: "Chat", knowledge: "Wissen", images: "Galerie", tools: "Bildwerkzeuge", models: "Meine Modelle", hub: "Modelle finden", settings: "Einstellungen" };
   function showTab() {
     let tab = (location.hash || "#chat").slice(1);
     if (!TABS[tab]) tab = "chat";
@@ -90,6 +90,10 @@
     if (tab === "hub") { if (!S.recommendedLoaded) loadRecommended(); if (!S.searchedOnce) doSearch(); }
     if (tab === "settings") { loadSystem(); loadSettings(); loadLan(); loadLogs(); loadVoice(); renderLook(); loadAssistants(); loadMemory(); if (S.selfupdate) renderVersion(S.selfupdate); else checkUpdate(false); }
     if (tab === "chat") { updateThinkHint(); renderChatList(); renderMessages(); if (!TOUCH) setTimeout(() => $("#input").focus(), 50); }
+    if ((tab === "images" || tab === "tools") && window.LAI_images) window.LAI_images.show(tab);
+    if (tab === "knowledge" && window.LAI_knowledge) window.LAI_knowledge.show();
+    if (tab === "settings") loadImgSettings();
+    if (S.tab !== tab && S.tab) { closeModal(); closeMenu(); }  // z. B. Zurück-Taste bei offenem Fenster
     if (S.tab !== tab) { $("main").scrollTop = 0; if (tab === "settings") setTimeout(() => $("main").dispatchEvent(new Event("scroll")), 0); }
     S.tab = tab;
   }
@@ -1192,6 +1196,7 @@
     const media = [];
     const walk = (msgs) => (msgs || []).forEach(m => {
       if (m.image_url || m.video_url) media.push(m.image_url || m.video_url);
+      (m.images || []).forEach(x => { if (x && x.url && x.url !== m.image_url) media.push(x.url); });
       (m.vers || []).forEach(v => { if (v) { if (v.m && (v.m.image_url || v.m.video_url)) media.push(v.m.image_url || v.m.video_url); walk(v.tail); } });
     });
     walk(c.messages);
@@ -1341,9 +1346,31 @@
     const thinkHtml = think.trim() ? `<details class="think" ${thinkOpen ? "open" : ""}><summary>Gedankengang${thinkOpen ? " …" : ""}</summary><div class="think-body">${esc(think.trim())}</div></details>` : "";
     const tools = (msg.tools || []).map(t => `<details class="tool-call"><summary>${ic(TOOL_ICONS[t.name] || "wrench", "sm")} ${esc(TOOL_NAMES[t.name] || t.name)}${t.error ? " – Fehler" : ""}</summary><pre>${esc(typeof t.args === "string" ? t.args : JSON.stringify(t.args || {}, null, 1))}\n→ ${esc(String(t.error || t.result || "").slice(0, 4000))}</pre></details>`).join("");
     const files = (msg.files_out || []).map(f => `<a class="file-out" href="${esc(f.url)}" download="${esc(f.name)}">${ic("file-down")}<span>${esc(f.name)}</span><span class="muted small-text">${fmtBytes(f.size)}</span></a>`).join("");
-    const src = (msg.sources || []).length ? `<div class="sources">${msg.sources.map((x, k) => `<span class="source" title="${esc(x.snippet || x.url || "")}">${x.url ? `<a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">` : ""}[${k + 1}] ${esc(x.title || x.file || x.url || "Quelle")}${x.page ? `, S. ${x.page}` : ""}${x.url ? "</a>" : ""}</span>`).join("")}</div>` : "";
-    const body = window.renderMarkdown(sp.rest);
-    return `${tools}${thinkHtml}${body || (streaming ? (tools ? "" : "") : "<i class='muted'>(leere Antwort)</i>")}${files}${src}`;
+    const srcs = msg.sources || [];
+    const src = srcs.length ? `<div class="sources"><span class="sources-title">${ic("library-big", "sm")} Quellen</span>${srcs.map((x, k) => x.url
+      ? `<a class="source" href="${esc(x.url)}" target="_blank" rel="noopener noreferrer" title="${esc(x.snippet || x.url)}">[${k + 1}] ${esc(x.title || x.url)}</a>`
+      : `<button type="button" class="source" ${srcAttrs(x, k)}>${srcs.length > 1 ? `<b>${k + 1}</b>` : ic("file-text", "sm")}<span>${esc(x.title || x.file || "Quelle")}${x.page ? `<span class="muted">, ${esc(x.unit === "Folie" ? "Folie" : "S.")} ${x.page}</span>` : ""}</span></button>`).join("")}</div>` : "";
+    let body = window.renderMarkdown(sp.rest);
+    if (srcs.length && body) body = citeify(body, srcs);
+    const prog = streaming && msg.progress && !sp.rest ? `<div class="img-progress small"><span class="spinner"></span> ${esc(msg.progress.stage || "Arbeitet …")}${msg.progress.total ? `<div class="bar"><span style="width:${Math.round(100 * msg.progress.step / msg.progress.total)}%"></span></div>` : ""}</div>` : "";
+    return `${tools}${thinkHtml}${prog}${body || (streaming ? "" : "<i class='muted'>(leere Antwort)</i>")}${files}${src}`;
+  }
+  // Quellen (Wissen/Websuche): Daten für das Fenster mit dem Auszug
+  function srcAttrs(x, k) {
+    return `data-src="${k + 1}" data-file="${esc(x.file || x.title || "")}" data-cid="${esc(x.cid || "")}" data-did="${esc(x.did || "")}" data-page="${esc(x.page || "")}" data-unit="${esc(x.unit || "")}" data-snip="${esc(x.snippet || "")}" title="${esc((x.snippet || "").slice(0, 300))}"`;
+  }
+  // [1], [2][3] im Antworttext → anklickbare Verweise (nicht in Code)
+  function citeify(html, srcs) {
+    let inCode = 0;
+    return html.split(/(<[^>]+>)/).map(part => {
+      if (part.startsWith("<")) {
+        if (/^<(pre|code)\b/i.test(part)) inCode++;
+        else if (/^<\/(pre|code)>/i.test(part)) inCode = Math.max(0, inCode - 1);
+        return part;
+      }
+      if (inCode) return part;
+      return part.replace(/\[(\d{1,2})\]/g, (m, n) => { const x = srcs[+n - 1]; return x && !x.url ? `<button type="button" class="cite" ${srcAttrs(x, +n - 1)}>${n}</button>` : m; });
+    }).join("");
   }
   const TOOL_NAMES = { calculator: "Rechner", datetime: "Datum & Zeit", convert_units: "Einheiten umrechnen", web_search: "Websuche", fetch_page: "Webseite lesen", run_python: "Python ausführen", create_file: "Datei erstellen", search_documents: "Dokumente durchsuchen", remember: "Gedächtnis" };
   const TOOL_ICONS = { calculator: "calculator", datetime: "clock", convert_units: "sliders-horizontal", web_search: "globe", fetch_page: "globe", run_python: "terminal", create_file: "file-down", search_documents: "library-big", remember: "brain" };
@@ -1387,12 +1414,17 @@
       const fname = "localai-" + (msg.prompt || "video").toLowerCase().replace(/[^a-z0-9äöü]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) + (mt.seed != null ? "-" + mt.seed : "") + "." + ext;
       const media = ext === "webp" ? `<img class="gen-img" src="${esc(msg.video_url)}" alt="${esc(msg.prompt || "Video")}">`
         : `<video class="gen-video" src="${esc(msg.video_url)}" controls loop autoplay muted playsinline></video>`;
-      inner = `${media}<div class="gen-img-actions"><a href="${esc(msg.video_url)}" download="${esc(fname)}">${ic("download", "sm")} Speichern</a>${mt.seed != null ? `<a href="#" class="reuse-seed" data-seed="${mt.seed}" title="Seed übernehmen: gleiche Beschreibung ergibt wieder dieses Video">${ic("refresh-cw", "sm")} Seed ${mt.seed} übernehmen</a>` : ""}</div>`;
+      inner = `${media}<div class="gen-img-actions"><a href="${esc(msg.video_url)}" download="${esc(fname)}">${ic("download", "sm")} Speichern</a><a href="#" class="img-tools" data-video="1" data-url="${esc(msg.video_url)}" title="Flüssiger machen oder hochskalieren">${ic("wand-sparkles", "sm")} Bearbeiten</a>${mt.seed != null ? `<a href="#" class="reuse-seed" data-seed="${mt.seed}" title="Seed übernehmen: gleiche Beschreibung ergibt wieder dieses Video">${ic("refresh-cw", "sm")} Seed ${mt.seed} übernehmen</a>` : ""}</div>`;
     } else if (msg.image_url) {
-      const mt = msg.image_meta || {};
-      const fname = "localai-" + (msg.prompt || "bild").toLowerCase().replace(/[^a-z0-9äöü]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) + (mt.seed != null ? "-" + mt.seed : "") + ".png";
-      inner = `<a href="${esc(msg.image_url)}" target="_blank" rel="noopener" title="In voller Grösse öffnen"><img class="gen-img" src="${esc(msg.image_url)}" alt="${esc(msg.prompt || "Bild")}" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('i'),{className:'muted',textContent:'(Bild nicht mehr vorhanden)'}))"></a>
-        <div class="gen-img-actions"><a href="${esc(msg.image_url)}" download="${esc(fname)}">${ic("download", "sm")} Speichern</a>${mt.seed != null ? `<a href="#" class="reuse-seed" data-seed="${mt.seed}" title="Seed übernehmen: gleiche Beschreibung ergibt wieder dieses Bild – kleine Änderungen an der Beschreibung ergeben ähnliche Bilder">${ic("refresh-cw", "sm")} Seed ${mt.seed} übernehmen</a>` : ""}</div>`;
+      const list = msg.images && msg.images.filter(Boolean).length > 1 ? msg.images.filter(Boolean) : [{ url: msg.image_url, meta: msg.image_meta || {} }];
+      const one = (x) => {
+        const mt = x.meta || {};
+        const fname = "localai-" + (msg.prompt || "bild").toLowerCase().replace(/[^a-z0-9äöü]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) + (mt.seed != null ? "-" + mt.seed : "") + ".png";
+        return `<figure class="gen-fig"><a href="${esc(x.url)}" target="_blank" rel="noopener" title="In voller Grösse öffnen"><img class="gen-img" src="${esc(x.url)}" alt="${esc(msg.prompt || "Bild")}" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('i'),{className:'muted',textContent:'(Bild nicht mehr vorhanden)'}))"></a>
+        <div class="gen-img-actions"><a href="${esc(x.url)}" download="${esc(fname)}">${ic("download", "sm")} Speichern</a><a href="#" class="img-tools" data-url="${esc(x.url)}" title="Hochskalieren, Gesichter, Freistellen, Neu malen, Erweitern, Animieren …">${ic("wand-sparkles", "sm")} Bearbeiten</a>${mt.seed != null ? `<a href="#" class="reuse-seed" data-seed="${mt.seed}" title="Seed übernehmen: gleiche Beschreibung ergibt wieder dieses Bild – kleine Änderungen an der Beschreibung ergeben ähnliche Bilder">${ic("refresh-cw", "sm")} Seed ${mt.seed}</a>` : ""}</div></figure>`;
+      };
+      const pending = streaming && msg.progress ? `<div class="img-progress small"><span class="spinner"></span> ${esc(msg.progress.stage || "weitere Bilder …")}</div>` : "";
+      inner = list.length > 1 ? `<div class="gen-grid">${list.map(one).join("")}</div>${pending}` : one(list[0]) + pending;
     } else if (msg.error) {
       inner = window.renderMarkdown(msg.content || "**Fehler**");
     } else if (streaming || msg.job) {
@@ -1415,6 +1447,16 @@
     const stats = parts.length && !streaming ? `<div class="stats">${parts.map(x => `<span>${x}</span>`).join("")}</div>` : "";
     return `<div class="msg assistant ${msg.error ? "error" : ""}"${attrs || ""}><div class="body">${inner}</div>${stats}${actions || ""}</div>`;
   }
+  // „Bearbeiten“ unter einem erzeugten Bild: Bildwerkzeuge mit diesem Bild öffnen
+  $("#messages").addEventListener("click", (ev) => {
+    const a = ev.target.closest && ev.target.closest(".img-tools");
+    if (!a) return;
+    ev.preventDefault();
+    const name = a.dataset.url.split("/").pop(), it = { name, url: a.dataset.url, video: !!a.dataset.video };
+    const tools = a.dataset.video ? [["interpolate", "film", "Flüssiger machen (Zwischenbilder)"], ["video_upscale", "video", "Video hochskalieren"]] : [["upscale", "image-upscale", "Hochskalieren"], ["faces", "scan-face", "Gesichter verbessern"], ["background", "scissors", "Hintergrund entfernen"],
+      ["ocr", "scan-text", "Text erkennen"], ["inpaint", "paintbrush", "Bereich neu malen"], ["outpaint", "expand", "Bild erweitern"], ["variation", "layers-2", "Varianten"], ["animate", "clapperboard", "Animieren"]];
+    openMenu(a, tools.map(([id, icon, label]) => ({ icon, label, run: () => window.LAI_images && window.LAI_images.openTool(id, it) })));
+  });
   // „Seed übernehmen“ unter einem erzeugten Bild
   $("#messages").addEventListener("click", (ev) => {
     const a = ev.target.closest && ev.target.closest(".reuse-seed");
@@ -1427,6 +1469,7 @@
   function renderMessages() {
     const c = currentChat();
     $("#chatTitle").textContent = c ? c.title : "Chat";
+    if (window.LAI_knowledge) window.LAI_knowledge.renderBar(c);
     const box = $("#messages");
     if (!c || !c.messages.length) {
       const list = S.assistants.length ? S.assistants : [];
@@ -1680,6 +1723,8 @@
     $("#thinkSel").classList.toggle("hidden", img);
     $("#thinkHint").classList.toggle("hidden", img);
     $("#imgOpts").classList.toggle("hidden", !img);
+    if (window.LAI_knowledge) window.LAI_knowledge.renderBar(currentChat());
+    $("#enhanceBtn").classList.toggle("hidden", !img);
     $("#imgOptsTitle").textContent = vid ? "🎬 Video erzeugen" : "🎨 Bild erzeugen";
     $("#input").placeholder = vid ? "Video beschreiben, z. B. „a cat walking through a rainy alley“ …"
       : img ? "Bild beschreiben, z. B. „lighthouse at sunset, oil painting“ …"
@@ -1691,7 +1736,19 @@
   }
 
   // ---- Bilder erzeugen (Bildmodell im Chat gewählt): Grösse, Schritte, Seed, "Ohne" (negativer Prompt)
-  const IMG = Object.assign({ size: "auto", steps: "", neg: "", strength: 0.6, frames: "" }, LS.get("imgOpts", {}));
+  const IMG = Object.assign({ size: "auto", steps: "", neg: "", strength: 0.6, frames: "", style: "", count: 1, lora: "", loraW: 0.8 }, LS.get("imgOpts", {}));
+  S.styles = [];
+  S.loras = [];
+  api("/api/images/styles").then(d => { S.styles = d.styles || []; const sel = $("#imgStyle"); sel.innerHTML = `<option value="">Kein Stil</option>` + styleOptions(IMG.style); }).catch(() => {});
+  function styleOptions(cur) { return S.styles.map(st => `<option value="${esc(st.id)}" ${st.id === cur ? "selected" : ""}>${esc(st.label)}</option>`).join(""); }
+  function styleLabel(id) { const st = S.styles.find(x => x.id === id); return st ? st.label : ""; }
+  let loraLoaded = 0;
+  async function loadLoras(force) {
+    if (!force && Date.now() - loraLoaded < 20000) return;
+    loraLoaded = Date.now();
+    try { const d = await api("/api/tools"); S.loras = d.loras || []; } catch { /* */ }
+    const e = chatEngine(); if (e && e.kind === "image") renderImgOpts(e);
+  }
   const IMG_SIZES = [[512, 512], [768, 768], [1024, 1024], [512, 768], [768, 512], [768, 1024], [1024, 768], [832, 1216], [1216, 832]];
   const VID_SIZES = [[480, 272], [512, 288], [640, 352], [704, 480], [832, 480], [480, 832], [512, 512], [1024, 576], [1280, 704]];
   function imgDefaults(e) { return (e && e.image && e.image.defaults) || { steps: 4, size: 512, guidance: 7.5, negative: true }; }
@@ -1713,8 +1770,24 @@
     $("#imgStrength").value = IMG.strength;
     $("#imgStrengthVal").textContent = Math.round(IMG.strength * 100) + " %";
     $("#imgStrengthWrap").classList.toggle("hidden", !S.attachment || vid);
+    $("#imgStyle").value = S.styles.some(x => x.id === IMG.style) ? IMG.style : "";
+    $("#imgCount").value = String(IMG.count || 1);
+    const lsel = $("#imgLora"), canLora = !vid && e.image && e.image.lora !== false && S.loras.length;
+    $("#imgLoraWrap").classList.toggle("hidden", !canLora);
+    if (canLora) {
+      const lh = `<option value="">keine</option>` + S.loras.map(l => `<option value="${esc(l.file)}">${esc(l.name)}</option>`).join("");
+      if (lsel.dataset.html !== lh) { lsel.innerHTML = lh; lsel.dataset.html = lh; }
+      lsel.value = S.loras.some(l => l.file === IMG.lora) ? IMG.lora : "";
+      $("#imgLoraW").value = IMG.loraW;
+      $("#imgLoraW").classList.toggle("hidden", !lsel.value);
+    }
+    loadLoras();
   }
-  const saveImg = () => LS.set("imgOpts", { size: IMG.size, steps: IMG.steps, neg: IMG.neg, strength: IMG.strength, frames: IMG.frames });
+  const saveImg = () => LS.set("imgOpts", { size: IMG.size, steps: IMG.steps, neg: IMG.neg, strength: IMG.strength, frames: IMG.frames, style: IMG.style, count: IMG.count, lora: IMG.lora, loraW: IMG.loraW });
+  $("#imgStyle").addEventListener("change", () => { IMG.style = $("#imgStyle").value; saveImg(); });
+  $("#imgCount").addEventListener("change", () => { IMG.count = +$("#imgCount").value || 1; saveImg(); });
+  $("#imgLora").addEventListener("change", () => { IMG.lora = $("#imgLora").value; $("#imgLoraW").classList.toggle("hidden", !IMG.lora); saveImg(); });
+  $("#imgLoraW").addEventListener("input", () => { IMG.loraW = +$("#imgLoraW").value || 0.8; saveImg(); });
   $("#vidFrames").addEventListener("input", () => { IMG.frames = $("#vidFrames").value; saveImg(); });
   $("#imgSize").addEventListener("change", () => { IMG.size = $("#imgSize").value; saveImg(); });
   $("#imgSteps").addEventListener("input", () => { IMG.steps = $("#imgSteps").value; saveImg(); });
@@ -1729,8 +1802,20 @@
     if (S.attachment) o.strength = IMG.strength;
     const e = chatEngine();
     if (e && e.image && e.image.video && +IMG.frames > 0) o.frames = Math.round(+IMG.frames);
+    if (IMG.style) o.style = IMG.style;
+    if (!(e && e.image && e.image.video) && IMG.count > 1) o.count = IMG.count;
+    if (IMG.lora && S.loras.some(l => l.file === IMG.lora) && !(e && e.image && e.image.video)) o.loras = [{ file: IMG.lora, weight: IMG.loraW }];
     return o;
   }
+
+  $("#enhanceBtn").addEventListener("click", async () => {
+    const inp = $("#input"), b = $("#enhanceBtn");
+    if (!inp.value.trim()) { toast("Zuerst kurz beschreiben, was auf dem Bild sein soll – dann verbessern.", "error"); return; }
+    b.disabled = true; b.innerHTML = `<span class="spinner"></span>`;
+    try { const d = await api("/api/images/enhance", { body: { prompt: inp.value } }); inp.value = d.prompt; inp.dispatchEvent(new Event("input")); toast("Beschreibung verbessert (mit " + d.model + ").", "ok"); }
+    catch (e) { toast(e.message, "error"); }
+    finally { b.disabled = false; b.innerHTML = ic("sparkles"); }
+  });
 
   // ---- Einstellungen des Chats: Max. Tokens und Denk-Stufe gelten überall; Anweisung + Temperatur gehören zum Assistenten
   const chatSettings = LS.get("chatSettings", { system: "Du bist ein hilfreicher Assistent. Antworte auf Deutsch.", temperature: 0.7, max_tokens: 2048 });
@@ -2249,11 +2334,44 @@
     clearAttachment();
     const jobId = newJobId();
     const asst = at != null ? c.messages[at] : {};
+    ["images", "image_url", "video_url", "image_meta", "error", "stopped", "stats"].forEach(k => delete asst[k]);
     Object.assign(asst, { role: "assistant", kind: "image", video: vid, content: "", reasoning: "", prompt: text, model: `${e.model_name} · ${e.device}`, job: jobId });
     if (at == null) c.messages.push(asst);
     LS.set("activeChat", S.activeChat); putChat(c).catch(() => saveChats(c)); renderChatList(); renderMessages();
     const body = JSON.stringify({ job_id: jobId, chat_id: c.id, model_id: e.model_id, prompt: text, image: attach || undefined, image_opts: opts });
     return followJob(c, asst, (signal) => fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body }));
+  }
+
+  // ---- Wissen: Chat mit einer Sammlung starten / ein Dokument zusammenfassen (neuer Chat)
+  function textEngine() {
+    const e = chatEngine();
+    if (e && e.kind !== "image") return e;
+    return readyEngines().filter(x => x.kind !== "image").sort((a, b) => (b.last_used || 0) - (a.last_used || 0))[0] || null;
+  }
+  function askKnowledge(cid) {
+    location.hash = "#chat";
+    let c = currentChat();
+    if (!c || c.messages.length) c = newChat();
+    c.knowledge = [cid];
+    const e = textEngine(); if (e) c.model_id = e.model_id;
+    saveChats(c); renderChatList(); renderMessages(); renderModelPicker(); updateChatAvailability();
+    if (!TOUCH) setTimeout(() => $("#input").focus(), 80);
+  }
+  function startDocSummary(k) {
+    const e = textEngine();
+    if (!e) { toast("Zum Zusammenfassen bitte zuerst unter „Meine Modelle“ ein Chatmodell laden.", "error"); return; }
+    location.hash = "#chat";
+    const c = newChat();
+    c.knowledge = [k.cid]; c.model_id = e.model_id;
+    const lbl = { kurz: "kurz", normal: "", lang: "ausführlich" }[k.detail || "normal"];
+    c.title = "📄 " + k.name.slice(0, 50);
+    c.messages.push({ role: "user", content: `Fasse das Dokument „${k.name}“ ${lbl ? lbl + " " : ""}zusammen.`, files: [{ name: k.name, chars: k.chars || 0 }] });
+    const jobId = newJobId();
+    const asst = { role: "assistant", content: "", reasoning: "", model: `${e.model_name} · ${e.device}`, model_id: e.model_id, job: jobId, progress: { step: 0, total: 0, stage: "Startet …" } };
+    c.messages.push(asst);
+    LS.set("activeChat", S.activeChat); putChat(c).catch(() => saveChats(c)); renderChatList(); renderMessages(); renderModelPicker(); updateChatAvailability();
+    const body = JSON.stringify({ job_id: jobId, chat_id: c.id, model_id: e.model_id, cid: k.cid, did: k.did, detail: k.detail || "normal" });
+    return followJob(c, asst, (signal) => fetch("/api/knowledge/summarize", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body }));
   }
 
   const newGen = (follower) => ({ jobs: [], aborts: new Set(), userStopped: false, follower: !!follower, n: 0 });
@@ -2276,8 +2394,10 @@
       else if (ev.type === "think") asst.reasoning += ev.text;
       else if (ev.type === "progress") asst.progress = { step: ev.step, total: ev.total, stage: ev.stage || "" };
       else if (ev.type === "image") {
-        asst.image_url = ev.url; delete asst.progress;
-        asst.image_meta = { width: ev.width, height: ev.height, steps: ev.steps, seed: ev.seed, seconds: ev.seconds, i2i: ev.image_to_image };
+        const meta = { width: ev.width, height: ev.height, steps: ev.steps, seed: ev.seed, seconds: ev.seconds, i2i: ev.image_to_image };
+        if (!ev.index) { asst.image_url = ev.url; asst.image_meta = meta; }
+        if (ev.count > 1) { asst.images = asst.images || []; asst.images[ev.index || 0] = { url: ev.url, meta }; }
+        delete asst.progress;
       }
       else if (ev.type === "video") {
         asst.video_url = ev.url; asst.video = true; delete asst.progress;
@@ -2943,6 +3063,80 @@
 
   // "Zum Startbildschirm hinzufügen" (PWA): Service Worker nur in sicherer Umgebung (localhost oder HTTPS)
   if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("/sw.js").catch(() => {});
+
+  // ------------------------------------------------------------------ Einstellungen: Bilder & LoRA
+  async function loadImgSettings() {
+    let d;
+    try { d = await api("/api/tools"); } catch (e) { $("#toolModels").innerHTML = `<span class="muted">${esc(e.message)}</span>`; return; }
+    S.loras = d.loras || [];
+    $("#toolsDevice").value = d.device || "AUTO";
+    const rows = Object.entries(d.tools).map(([k, t]) => `<div class="li"><span>${esc(t.label)}</span><span class="muted small-text">${t.ready ? "✓ bereit" : "nicht geladen · " + fmtBytes(t.missing_bytes)}</span>
+      ${t.ready ? "" : `<button class="btn sm" data-inst="${k}">${ic("cloud-download", "sm")}Laden</button>`}</div>`)
+      .concat(Object.entries(d.controlnets).map(([k, t]) => `<div class="li"><span>ControlNet: ${esc(t.label)}</span><span class="muted small-text">${t.ready ? "✓ bereit" : "nicht geladen · " + fmtBytes(t.size)}</span>
+      ${t.ready ? "" : `<button class="btn sm" data-inst="${k}">${ic("cloud-download", "sm")}Laden</button>`}</div>`));
+    $("#toolModels").innerHTML = rows.join("");
+    $("#loraList").innerHTML = S.loras.length ? S.loras.map(l => `<div class="li"><span>${ic("feather", "sm")} ${esc(l.name)}</span><span class="muted small-text">${fmtBytes(l.size)}${l.folder ? " · " + esc(l.folder.replace("--", "/")) : ""}</span>
+      <button class="btn sm ghost danger" data-lora-del="${esc(l.file)}" title="Löschen">${ic("trash-2", "sm")}</button></div>`).join("")
+      : `<div class="muted small-text">Noch keine LoRA vorhanden. Link einfügen oder .safetensors-Dateien in den Ordner models\\loras kopieren.</div>`;
+    const dl = (d.downloads || []).filter(x => x.kind === "lora");
+    if (dl.length) $("#loraList").insertAdjacentHTML("beforeend", dl.map(x => `<div class="li"><span>${ic("cloud-download", "sm")} ${esc(x.label)}</span><span class="muted small-text">${x.state === "error" ? esc(x.error || "Fehler") : (x.total ? Math.round(100 * x.done / x.total) : 0) + " %"}</span></div>`).join(""));
+  }
+  $("#toolsDevice").addEventListener("change", async () => {
+    try { await api("/api/tools/device", { body: { device: $("#toolsDevice").value } }); toast("Gespeichert.", "ok"); } catch (e) { toast(e.message, "error"); }
+  });
+  $("#toolModels").addEventListener("click", async (ev) => {
+    const b = ev.target.closest("[data-inst]"); if (!b) return;
+    b.disabled = true;
+    try { await api("/api/tools/install", { body: { tool: b.dataset.inst } }); toast("Download gestartet (Modelle → Downloads).", "ok"); } catch (e) { toast(e.message, "error"); }
+    setTimeout(loadImgSettings, 800);
+  });
+  $("#loraForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const v = $("#loraLink").value.trim(); if (!v) return;
+    try { const d = await api("/api/loras/download", { body: { link: v } }); toast(`${d.job.label} wird geladen …`, "ok"); $("#loraLink").value = ""; }
+    catch (e) { toast(e.message, "error"); }
+    setTimeout(loadImgSettings, 800);
+  });
+  $("#loraList").addEventListener("click", async (ev) => {
+    const b = ev.target.closest("[data-lora-del]"); if (!b) return;
+    if (!confirmBox("Diese LoRA-Datei löschen?")) return;
+    try { await api("/api/loras/delete", { body: { file: b.dataset.loraDel } }); } catch (e) { toast(e.message, "error"); }
+    loraLoaded = 0; loadImgSettings();
+  });
+
+  // ------------------------------------------------------------------ Schnittstelle für images.js (Galerie, Werkzeuge)
+  async function attachImageUrl(url, name) {
+    location.hash = "#chat";
+    const e = chatEngine();
+    if (!e || (e.kind !== "image" && !e.vision)) { toast("Zuerst im Chat ein Bildmodell (oder ein Modell mit Bildverständnis) wählen.", "error"); return; }
+    try {
+      const blob = await (await fetch(url)).blob();
+      await addFiles([new File([blob], name || "bild.png", { type: blob.type || "image/png" })]);
+      toast("Bild angehängt.", "ok");
+    } catch (err) { toast("Bild konnte nicht angehängt werden.", "error"); }
+  }
+  function reuseImageSettings(it) {
+    location.hash = "#chat";
+    if (it.model_id && engOf(it.model_id) && engOf(it.model_id).state === "ready") { chooseChatModel(it.model_id); updateChatAvailability(); }
+    else if (it.model) toast(`Hinweis: erzeugt mit „${it.model}“ – für das gleiche Ergebnis dieses Modell laden.`);
+    if (it.style !== undefined) { IMG.style = it.style || ""; }
+    if (it.negative_prompt) IMG.neg = it.negative_prompt;
+    if (it.width && it.height && IMG_SIZES.some(([w, h]) => w === it.width && h === it.height)) IMG.size = `${it.width}x${it.height}`;
+    IMG.count = 1; saveImg();
+    $("#input").value = it.prompt || ""; $("#input").dispatchEvent(new Event("input"));
+    if (it.seed != null) $("#imgSeed").value = it.seed;
+    const e = chatEngine(); if (e && e.kind === "image") renderImgOpts(e);
+    setTimeout(() => $("#input").focus(), 60);
+  }
+  function insertIntoChat(text) {
+    location.hash = "#chat";
+    const inp = $("#input");
+    inp.value = (inp.value ? inp.value + "\n\n" : "") + text; inp.dispatchEvent(new Event("input"));
+    setTimeout(() => inp.focus(), 60);
+  }
+  window.LAI = { $, $$, esc, ic, api, toast, openModal, closeModal, fmtBytes, LS, download, openMenu, styleOptions, styleLabel,
+    currentTab: () => S.tab, openChatById: (id) => { location.hash = "#chat"; openChat(id); }, reuseImageSettings, attachImageUrl, insertIntoChat,
+    currentChat, chatEngine, saveChat: (c) => putChat(c).catch(() => saveChats(c)), renderMessages, updateComposer, startDocSummary, askKnowledge };
 
   // ------------------------------------------------------------------ Start
   applyLook();

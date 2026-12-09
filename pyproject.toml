@@ -16,6 +16,8 @@ dependencies = [
     "sounddevice>=0.4; sys_platform == 'win32'",
     "pypdf>=5",
     "segno>=1.6",
+    "imageio-ffmpeg>=0.5",
+    "pypdfium2>=4.30",
 ]
 
 [tool.uv]

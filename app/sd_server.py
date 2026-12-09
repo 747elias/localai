@@ -118,6 +118,12 @@ def prepare_and_start(args: argparse.Namespace) -> None:
             cmd += ["--vae-tiling"]  # weniger Speicher beim Fertigstellen grosser Bilder/Videos
         if args.threads:
             cmd += ["--threads", str(args.threads)]
+        if args.lora_dir:
+            Path(args.lora_dir).mkdir(parents=True, exist_ok=True)
+            cmd += ["--lora-model-dir", args.lora_dir]
+        if args.control_net:
+            cmd += ["--control-net", args.control_net]
+            STATE["control_net"] = args.control_net
         log.info("Starte: %s", " ".join(cmd))
         kw: dict[str, Any] = {"creationflags": 0x08000000} if IS_WINDOWS else {"env": engines.lib_env(exe.parent)}
         p = subprocess.Popen(cmd, cwd=str(work), stdout=sys.stdout, stderr=subprocess.STDOUT, **kw)
@@ -195,8 +201,28 @@ def _worker(body: dict[str, Any], q: "queue.Queue[tuple[str, Any]]", cancel_ev: 
             neg = str(body.get("negative_prompt") or "").strip()
             if neg and d.get("negative"):
                 req["negative_prompt"] = neg
+            loras = [{"path": str(x.get("path")), "multiplier": float(x.get("weight") or 1.0)}
+                     for x in (body.get("loras") or []) if isinstance(x, dict) and x.get("path")]
+            if loras:
+                req["lora"] = loras
+            ctrl = body.get("control")
+            if isinstance(ctrl, str) and ctrl.startswith("data:image/"):
+                if not STATE.get("control_net"):
+                    raise RuntimeError("Für Skizze/Pose wird ein ControlNet gebraucht (wird automatisch geladen).")
+                req["control_image"] = _rgb_png(ctrl, (width, height))
+                req["control_strength"] = max(0.0, min(2.0, float(body.get("control_strength") or 0.9)))
+            mask = body.get("mask")
             img = body.get("image")
-            if isinstance(img, str) and img.startswith("data:image/"):
+            if isinstance(mask, str) and mask.startswith("data:image/"):
+                if not (isinstance(img, str) and img.startswith("data:image/")):
+                    raise RuntimeError("Zum Neumalen eines Bereichs wird das Bild gebraucht.")
+                if not fam.get("i2i") or video:
+                    raise RuntimeError("Dieses Modell kann keine Bereiche neu malen. Bitte ein Bildmodell wie "
+                                       "SD-Turbo, Stable Diffusion 1.5/XL oder FLUX laden.")
+                req["init_image"] = _rgb_png(img, (width, height))
+                req["mask_image"] = _mask_png(mask, (width, height))
+                req["strength"] = max(0.05, min(1.0, float(body.get("strength") or 1.0)))
+            elif isinstance(img, str) and img.startswith("data:image/"):
                 if fam.get("ref"):
                     req["ref_images"] = [img]  # FLUX.2: Vorlage als Referenzbild (Bild bearbeiten)
                 elif fam.get("i2i"):
@@ -283,6 +309,45 @@ def _worker(body: dict[str, Any], q: "queue.Queue[tuple[str, Any]]", cancel_ev: 
             CURRENT_CANCEL["ev"] = None
 
 
+def _decode(data_url: str) -> Any:
+    import base64
+    import io
+
+    from PIL import Image
+    return Image.open(io.BytesIO(base64.b64decode(data_url.split(",", 1)[1])))
+
+
+def _png_url(img: Any) -> str:
+    import base64
+    import io
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _mask_png(data_url: str, size: tuple[int, int]) -> str:
+    """Maske als 1-Kanal-PNG (weiss = neu malen). Transparente Masken: Deckkraft zählt."""
+    from PIL import Image
+    im = _decode(data_url)
+    if im.mode in ("RGBA", "LA"):
+        im = im.getchannel("A")
+    return _png_url(im.convert("L").resize(size, Image.BILINEAR))
+
+
+def _rgb_png(data_url: str, size: tuple[int, int] | None = None) -> str:
+    from PIL import Image
+    im = _decode(data_url)
+    if im.mode in ("RGBA", "LA", "P"):
+        bg = Image.new("RGB", im.size, (0, 0, 0))
+        rgba = im.convert("RGBA")
+        bg.paste(rgba, (0, 0), rgba.getchannel("A"))
+        im = bg
+    im = im.convert("RGB")
+    if size and im.size != size:
+        im = im.resize(size, Image.LANCZOS)
+    return _png_url(im)
+
+
 def _err_text(r: httpx.Response) -> str:
     try:
         d = r.json()
@@ -310,7 +375,9 @@ def info() -> dict[str, Any]:
     return {"kind": STATE["mode"], "class": fam.get("label", ""), "defaults": STATE["cfg"], "name": STATE["name"],
             "device": STATE["device"], "image_to_image": bool(fam.get("i2i") or fam.get("ref")),
             "needs_image": bool(fam.get("needs_image")), "video": STATE["mode"] == "video",
-            "engine": "stable-diffusion.cpp"}
+            "engine": "stable-diffusion.cpp", "family": STATE["family"],
+            "inpaint": bool(fam.get("i2i")) and STATE["mode"] != "video", "lora": True,
+            "control_net": STATE.get("control_net") or ""}
 
 
 @app.post("/v1/cancel")
@@ -357,6 +424,8 @@ def main() -> None:
     ap.add_argument("--work-dir", default=str(CACHE_DIR / "sdcpp"))
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--vae-tiling", action="store_true")
+    ap.add_argument("--lora-dir", default="")
+    ap.add_argument("--control-net", default="")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)  # sonst jede Statusabfrage im Log

@@ -232,9 +232,18 @@ def _apply_event(m: dict[str, Any], ev: dict[str, Any]) -> None:
     elif t == "think":
         m["reasoning"] = (m.get("reasoning") or "") + str(ev.get("text", ""))
     elif t == "image":
-        m["image_url"] = ev.get("url")
-        m["image_meta"] = {"width": ev.get("width"), "height": ev.get("height"), "steps": ev.get("steps"),
-                           "seed": ev.get("seed"), "seconds": ev.get("seconds"), "i2i": ev.get("image_to_image")}
+        meta = {"width": ev.get("width"), "height": ev.get("height"), "steps": ev.get("steps"),
+                "seed": ev.get("seed"), "seconds": ev.get("seconds"), "i2i": ev.get("image_to_image")}
+        idx = int(ev.get("index") or 0)
+        if not idx:
+            m["image_url"] = ev.get("url")
+            m["image_meta"] = meta
+        if int(ev.get("count") or 1) > 1:  # Varianten: alle Bilder der Antwort
+            imgs = m.get("images") if isinstance(m.get("images"), list) else []
+            while len(imgs) <= idx:
+                imgs.append(None)
+            imgs[idx] = {"url": ev.get("url"), "meta": meta}
+            m["images"] = imgs
     elif t == "video":
         m["video_url"] = ev.get("url")
         m["video"] = True
@@ -266,7 +275,7 @@ def finish_job(chat_id: str, jid: str, events: list[str]) -> None:
             msg = next((lst[i] for lst, i in _slots(c) if lst[i].get("job") == jid), None)
         base = dict(msg) if msg else {"role": "assistant"}
         base["content"], base["reasoning"] = "", ""
-        for k in ("tools", "sources", "files_out", "error", "stats", "stopped"):
+        for k in ("tools", "sources", "files_out", "error", "stats", "stopped", "images"):
             base.pop(k, None)
         for raw in events:
             try:

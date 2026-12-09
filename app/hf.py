@@ -659,7 +659,12 @@ def _ov_quant_from_name(repo: str) -> str:
 
 
 # --------------------------------------------------------------------------- Downloads
+EXTRA_DIRS = {"tool": "tools", "lora": "loras", "controlnet": "controlnet"}  # unter models/
+
+
 def repo_folder(kind: str, repo: str) -> Path:
+    if kind in EXTRA_DIRS:
+        return GGUF_DIR.parent / EXTRA_DIRS[kind] / repo.replace("/", "--")
     base = GGUF_DIR if kind == "gguf" else OV_DIR
     return base / repo.replace("/", "--")
 

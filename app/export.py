@@ -125,7 +125,7 @@ def _split_row(line: str) -> list[str]:
 def _table(rows: list[list[str]]) -> str:
     n = max(len(r) for r in rows)
     w = int(9000 / max(n, 1))
-    xml = [f'<w:tbl><w:tblPr><w:tblStyle w:val="Table"/><w:tblW w:w="5000" w:type="pct"/></w:tblPr><w:tblGrid>'
+    xml = ['<w:tbl><w:tblPr><w:tblStyle w:val="Table"/><w:tblW w:w="5000" w:type="pct"/></w:tblPr><w:tblGrid>'
            + "".join(f'<w:gridCol w:w="{w}"/>' for _ in range(n)) + "</w:tblGrid>"]
     for ri, r in enumerate(rows):
         xml.append("<w:tr>")
