@@ -332,6 +332,7 @@
                   <button class="btn icon" id="chatToolsBtn" type="button" title="Werkzeuge für diesen Chat"><svg class="ic"><use href="#i-wrench"/></svg></button>
                   <span id="chatToolsChip" class="tools-chip hidden"></span>
                   <button class="btn icon" id="micBtn" type="button" title="Spracheingabe: klicken, sprechen, nochmals klicken (lokale Spracherkennung)"><svg class="ic"><use href="#i-mic"/></svg></button>
+                  <button class="btn icon" id="voiceChatBtn" type="button" title="Sprachgespräch: Antworten automatisch vorlesen" aria-pressed="false"><svg class="ic"><use href="#i-volume-2"/></svg></button>
                   <button class="btn icon hidden" id="enhanceBtn" type="button" title="Beschreibung verbessern: kurze Idee → ausführliche englische Bildbeschreibung (braucht zusätzlich ein geladenes Chatmodell)"><svg class="ic"><use href="#i-sparkles"/></svg></button>
                   <textarea id="input" rows="1" placeholder="Nachricht eingeben … (Enter = senden, Shift+Enter = neue Zeile)"></textarea>
                   <button class="btn primary" id="sendBtn" type="submit" title="Senden"><svg class="ic"><use href="#i-send-horizontal"/></svg><span class="hide-mobile">Senden</span></button>
@@ -460,10 +461,23 @@
               <div class="voice-checks">
                 <label class="row gap"><input type="checkbox" id="vAutostart"> Beim Start von LocalAI automatisch starten</label>
                 <label class="row gap"><input type="checkbox" id="vPolish"> Text mit dem geladenen Chat-Modell glätten (Füllwörter weg, Satzzeichen) – langsamer</label>
+                <label class="row gap"><input type="checkbox" id="vTranslate"> Diktat sofort mit dem geladenen Chat-Modell übersetzen</label>
+                <label>Zielsprache <select id="vTranslateTo"></select></label>
                 <label class="row gap win-only"><input type="checkbox" id="vSounds"> Töne bei Start/Ende der Aufnahme</label>
                 <label class="row gap win-only"><input type="checkbox" id="vRestore"> Zwischenablage nach dem Einfügen wiederherstellen</label>
               </div>
               <div id="voiceLast" class="small-text muted"></div>
+              <div class="voice-file">
+                <label>Audio- oder Videodatei transkribieren
+                  <input id="voiceFile" type="file" accept="audio/*,video/*,.m4a,.mp3,.wav,.mp4,.mov,.webm"></label>
+                <button class="btn small primary" id="voiceFileRun" type="button">Transkribieren, zusammenfassen &amp; Protokoll erstellen</button>
+                <div id="voiceFileStatus" class="small-text muted"></div>
+                <div id="voiceFileResult" class="hidden">
+                  <label>Transkript <textarea id="voiceFileText" rows="7" readonly></textarea></label>
+                  <div id="voiceFileSummary" class="note"></div>
+                  <a id="voiceSrtDownload" class="btn small hidden" download="transkript.srt">SRT-Untertitel herunterladen</a>
+                </div>
+              </div>
             </div>
 
             <div class="panel" id="imgPanel">
@@ -570,5 +584,6 @@
 <script src="images.js"></script>
 <script src="knowledge.js"></script>
 <script src="tools.js"></script>
+<script src="tts.js"></script>
 </body>
 </html>

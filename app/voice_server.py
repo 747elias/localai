@@ -31,6 +31,7 @@ log = logging.getLogger("localai.voice")
 IS_WINDOWS = os.name == "nt"
 SAMPLE_RATE = 16000
 MAX_SECONDS = 5 * 60
+MAX_TRANSCRIBE_SECONDS = 2 * 60 * 60
 MIN_SECONDS = 0.35          # kürzer = versehentlich gedrückt -> ignorieren
 
 STATE: dict[str, Any] = {"status": "loading", "error": None, "device": "", "model": "", "recording": False,
@@ -67,7 +68,7 @@ def load_pipe() -> None:
         STATE["error"] = str(exc)
 
 
-def transcribe(samples: Any, language: str | None = None) -> str:
+def transcribe(samples: Any, language: str | None = None, timestamps: bool = False) -> str | dict[str, Any]:
     """samples: float32-Werte (-1..1), 16 kHz mono."""
     pipe = STATE.get("pipe")
     if pipe is None:
@@ -77,7 +78,7 @@ def transcribe(samples: Any, language: str | None = None) -> str:
     with PIPE_LOCK:
         cfg = pipe.get_generation_config()
         cfg.task = "transcribe"
-        cfg.return_timestamps = False
+        cfg.return_timestamps = timestamps
         multilingual = bool(getattr(cfg, "is_multilingual", True))
         if lang and lang != "auto" and multilingual:
             tok = f"<|{lang}|>"
@@ -97,8 +98,16 @@ def transcribe(samples: Any, language: str | None = None) -> str:
     if text.lower().strip(" .!") in ("", "untertitel im auftrag des zdf", "vielen dank", "thank you",
                                      "untertitelung des zdf, 2020", "you", "danke"):
         if n < SAMPLE_RATE * 1.5 or _rms(samples) < 0.004:
-            return ""
-    return text
+            return {"text": "", "chunks": []} if timestamps else ""
+    if not timestamps:
+        return text
+    chunks = []
+    for chunk in getattr(res, "chunks", []) or []:
+        start, end = float(chunk.start_ts), float(chunk.end_ts)
+        content = str(chunk.text).strip()
+        if content and end > start >= 0:
+            chunks.append({"start": start, "end": end, "text": content})
+    return {"text": text, "chunks": chunks}
 
 
 def _rms(samples: Any) -> float:
@@ -112,15 +121,29 @@ def _rms(samples: Any) -> float:
 def polish(text: str) -> str:
     """Optional: Text mit dem geladenen Chat-Modell glätten (Füllwörter, Satzzeichen)."""
     a = ARGS
-    if not a.polish or not text or not a.app_url:
+    target = getattr(a, "translate_to", "")
+    if not text or not a.app_url or not (a.polish or target):
         return text
     try:
         import httpx
-        r = httpx.post(a.app_url.rstrip("/") + "/api/voice/polish", json={"text": text}, timeout=60, trust_env=False)
+        if target:
+            url = a.app_url.rstrip("/") + "/api/voice/translate"
+            payload = {"text": text, "target": target}
+        else:
+            url = a.app_url.rstrip("/") + "/api/voice/polish"
+            payload = {"text": text}
+        r = httpx.post(url, json=payload, timeout=60, trust_env=False)
         if r.status_code == 200:
             out = (r.json().get("text") or "").strip()
-            return out or text
+            if out:
+                return out
+            if target:
+                raise RuntimeError("Das Chatmodell hat keine Übersetzung geliefert.")
+        elif target:
+            raise RuntimeError(f"Übersetzung fehlgeschlagen (HTTP {r.status_code}).")
     except Exception as exc:  # noqa: BLE001
+        if target:
+            raise RuntimeError(f"Übersetzung fehlgeschlagen: {exc}") from exc
         log.warning("Glätten fehlgeschlagen: %s", exc)
     return text
 
@@ -318,7 +341,8 @@ class Dictation:
         t0 = time.time()
         try:
             text = polish(transcribe(samples))
-            STATE.update({"last_text": text, "last_seconds": round(time.time() - t0, 2), "last_at": time.time()})
+            STATE.update({"last_text": text, "last_error": "", "last_seconds": round(time.time() - t0, 2),
+                          "last_at": time.time()})
             if text:
                 STATE["count"] += 1
                 self._paste(text + " ")
@@ -384,12 +408,15 @@ def state() -> dict[str, Any]:
 
 
 @app.post("/transcribe")
-async def transcribe_http(request: Request, language: str | None = None) -> Any:
+async def transcribe_http(request: Request, language: str | None = None, timestamps: bool = False) -> Any:
     raw = await request.body()
     if len(raw) < 4 or len(raw) % 4:
         return JSONResponse({"error": "Keine gültigen Audiodaten."}, status_code=400)
+    max_samples = SAMPLE_RATE * (MAX_TRANSCRIBE_SECONDS if timestamps else MAX_SECONDS)
+    if len(raw) > max_samples * 4:
+        return JSONResponse({"error": "Die Audiodatei ist länger als erlaubt."}, status_code=413)
     samples = array("f")
-    samples.frombytes(raw[: SAMPLE_RATE * MAX_SECONDS * 4])
+    samples.frombytes(raw)
     if sys.byteorder == "big":
         samples.byteswap()
     if len(samples) < SAMPLE_RATE * MIN_SECONDS:
@@ -398,14 +425,17 @@ async def transcribe_http(request: Request, language: str | None = None) -> Any:
     t0 = time.time()
     STATE["transcribing"] = True
     try:
-        text = await asyncio.get_running_loop().run_in_executor(None, transcribe, samples, language)
+        result = await asyncio.get_running_loop().run_in_executor(None, transcribe, samples, language, timestamps)
     except Exception as exc:  # noqa: BLE001
         log.exception("Erkennen")
         return JSONResponse({"error": str(exc)}, status_code=500)
     finally:
         STATE["transcribing"] = False
+    text = result.get("text", "") if isinstance(result, dict) else result
     STATE.update({"last_text": text, "last_seconds": round(time.time() - t0, 2), "last_at": time.time()})
-    return {"text": text, "seconds": round(time.time() - t0, 2), "audio_seconds": round(len(samples) / SAMPLE_RATE, 1)}
+    data = dict(result) if isinstance(result, dict) else {"text": result}
+    data.update({"seconds": round(time.time() - t0, 2), "audio_seconds": round(len(samples) / SAMPLE_RATE, 1)})
+    return data
 
 
 def main() -> None:
@@ -422,6 +452,7 @@ def main() -> None:
     ap.add_argument("--polish", action="store_true")
     ap.add_argument("--sounds", action="store_true")
     ap.add_argument("--restore-clipboard", action="store_true")
+    ap.add_argument("--translate-to", default="")
     ap.add_argument("--app-url", default="")
     ARGS = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",

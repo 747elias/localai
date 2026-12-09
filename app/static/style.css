@@ -870,6 +870,10 @@ button.source:hover { border-color: var(--accent); color: var(--text); }
 .voice-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 14px; margin: 10px 0; }
 .voice-grid .grow { grid-column: span 2; }
 .voice-checks { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.voice-file { display: grid; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.voice-file textarea { width: 100%; margin-top: 4px; font-family: var(--sans); }
+.voice-file .note { white-space: pre-wrap; overflow-wrap: anywhere; }
+.voice-file input[type="file"] { display: block; margin-top: 6px; max-width: 100%; }
 .voice-rec { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
 .voice-rec .vr { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; flex: 1 1 240px; font-size: .93rem; }
 .voice-rec .vr b { display: block; }

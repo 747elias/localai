@@ -2417,7 +2417,10 @@
       else if (ev.type === "sources") asst.sources = ev.sources || [];
       else if (ev.type === "file") (asst.files_out = asst.files_out || []).push({ name: ev.name, url: ev.url, size: ev.size });
       else if (ev.type === "title") { if (c.title === c.autoTitle) { c.title = ev.title; c.autoTitle = ev.title; renderChatList(); if (currentChat() === c) $("#chatTitle").textContent = c.title; } }
-      else if (ev.type === "done") { asst.stats = ev.stats; asst.stopped = ev.stopped; delete asst.progress; finished = true; }
+      else if (ev.type === "done") {
+        asst.stats = ev.stats; asst.stopped = ev.stopped; delete asst.progress; finished = true;
+        if (!ev.stopped && !asst.error && window.LAI_tts) window.LAI_tts.readOnce(asst, asst.content || "");
+      }
       else if (ev.type === "error") { asst.error = true; asst.content += (asst.content ? "\n\n" : "") + "**Fehler:** " + ev.message; finished = true; }
     };
     const redraw = (final) => {
@@ -2611,11 +2614,14 @@
     $("#vLang").innerHTML = opt(d.languages, s.voice_language);
     $("#vHotkey").innerHTML = opt(d.hotkeys, s.voice_hotkey);
     $("#vMode").value = s.voice_mode;
+    $("#vTranslateTo").innerHTML = opt(d.translate_languages, s.voice_translate_to || "en");
     if (document.activeElement !== $("#vWords")) $("#vWords").value = s.voice_words || "";
     $("#vAutostart").checked = !!s.voice_autostart; $("#vPolish").checked = !!s.voice_polish;
+    $("#vTranslate").checked = !!s.voice_translate;
     $("#vSounds").checked = !!s.voice_sounds; $("#vRestore").checked = !!s.voice_restore_clipboard;
     const sv = d.status.svc || {};
     $("#voiceLast").innerHTML = [sv.hotkey_note ? `⚠ ${esc(sv.hotkey_note)}` : "", sv.error_mic ? `⚠ ${esc(sv.error_mic)}` : "",
+      sv.last_error ? `⚠ ${esc(sv.last_error)}` : "",
       sv.last_text ? `Zuletzt erkannt (${String(sv.last_seconds).replace(".", ",")} s): „${esc(sv.last_text.slice(0, 200))}“` : ""].filter(Boolean).join("<br>");
     renderVoiceStatus(Object.assign({}, S.voiceStatus, { state: d.status.state, model: d.status.model, device: d.status.device, error: d.status.error }));
   }
@@ -2624,14 +2630,45 @@
   }
   [["#vModel", "voice_model"], ["#vDevice", "voice_device"], ["#vLang", "voice_language"], ["#vHotkey", "voice_hotkey"], ["#vMode", "voice_mode"]]
     .forEach(([sel, key]) => $(sel).addEventListener("change", () => saveVoice({ [key]: $(sel).value })));
-  [["#vAutostart", "voice_autostart"], ["#vPolish", "voice_polish"], ["#vSounds", "voice_sounds"], ["#vRestore", "voice_restore_clipboard"]]
+  [["#vAutostart", "voice_autostart"], ["#vPolish", "voice_polish"], ["#vTranslate", "voice_translate"],
+    ["#vSounds", "voice_sounds"], ["#vRestore", "voice_restore_clipboard"]]
     .forEach(([sel, key]) => $(sel).addEventListener("change", () => saveVoice({ [key]: $(sel).checked })));
+  $("#vTranslateTo").addEventListener("change", () => saveVoice({ voice_translate_to: $("#vTranslateTo").value }));
   $("#vWords").addEventListener("change", () => saveVoice({ voice_words: $("#vWords").value.trim() }));
   $("#voiceStartBtn").addEventListener("click", async () => {
     try { renderVoice(await api("/api/voice/start", { body: {} })); toast("Spracheingabe startet …"); } catch (e) { toast(e.message, "error"); }
   });
   $("#voiceStopBtn").addEventListener("click", async () => {
     try { renderVoice(await api("/api/voice/stop", { body: {} })); } catch (e) { toast(e.message, "error"); }
+  });
+  let voiceSrtUrl = "";
+  $("#voiceFileRun").addEventListener("click", async () => {
+    const file = $("#voiceFile").files[0];
+    if (!file) { toast("Bitte zuerst eine Audio- oder Videodatei auswählen.", "error"); return; }
+    const b = $("#voiceFileRun"), status = $("#voiceFileStatus");
+    b.disabled = true; status.textContent = "Tonspur wird vorbereitet und lokal transkribiert …";
+    $("#voiceFileResult").classList.add("hidden");
+    try {
+      const settings = S.voiceInfo && S.voiceInfo.settings || {};
+      const query = new URLSearchParams({ filename: file.name, language: settings.voice_language || "de" });
+      const r = await fetch("/api/voice/transcribe-file?" + query, {
+        method: "POST", headers: { "Content-Type": file.type || "application/octet-stream" }, body: file
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || d.error || "Fehler " + r.status);
+      $("#voiceFileText").value = d.text || "";
+      $("#voiceFileSummary").textContent = [d.summary || d.summary_error || "Keine Zusammenfassung verfügbar.", d.summary_note]
+        .filter(Boolean).join("\n\n");
+      $("#voiceFileResult").classList.remove("hidden");
+      if (voiceSrtUrl) URL.revokeObjectURL(voiceSrtUrl);
+      voiceSrtUrl = URL.createObjectURL(new Blob([d.srt], { type: "application/x-subrip;charset=utf-8" }));
+      $("#voiceSrtDownload").href = voiceSrtUrl;
+      $("#voiceSrtDownload").classList.remove("hidden");
+      status.textContent = `${d.segments} Abschnitte · ${String(d.audio_seconds).replace(".", ",")} Sekunden Audio`;
+    } catch (e) {
+      status.textContent = "";
+      toast(e.message, "error");
+    } finally { b.disabled = false; }
   });
 
   // ---- Mikrofon-Knopf im Chat: im Browser aufnehmen, lokal erkennen lassen, ins Eingabefeld schreiben
@@ -2686,7 +2723,13 @@
       const r = await fetch("/api/voice/transcribe", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: pcm.buffer });
       const d = await r.json();
       if (!r.ok) throw new Error(d.detail || "Fehler " + r.status);
-      const t = (d.text || "").trim();
+      let t = (d.text || "").trim();
+      if (!S.voiceInfo) S.voiceInfo = await api("/api/voice");
+      const settings = S.voiceInfo.settings || {};
+      if (t && settings.voice_translate) {
+        const translated = await api("/api/voice/translate", { body: { text: t, target: settings.voice_translate_to || "en" } });
+        t = (translated.text || "").trim();
+      }
       if (!t) toast("Nichts verstanden – bitte deutlicher oder näher am Mikrofon sprechen.");
       else {
         const el = $("#input"), a = el.selectionStart ?? el.value.length, b = el.selectionEnd ?? el.value.length;

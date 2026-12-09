@@ -28,7 +28,7 @@ from .models import DOWNLOAD_MARKER  # noqa: E402
 DEFAULTS: dict[str, Any] = {"voice_model": "", "voice_device": "", "voice_language": "de",
                             "voice_hotkey": "ctrl+win", "voice_mode": "hold", "voice_words": "",
                             "voice_polish": False, "voice_autostart": False, "voice_sounds": True,
-                            "voice_restore_clipboard": True}
+                            "voice_restore_clipboard": True, "voice_translate": False, "voice_translate_to": "en"}
 HOTKEY_LABELS = {"ctrl+win": "Strg + Windows-Taste", "ctrl_r": "Strg rechts", "alt+space": "Alt + Leertaste",
                  "f8": "F8", "f9": "F9", "f10": "F10", "pause": "Pause-Taste", "off": "Aus (nur Mikrofon-Knopf im Chat)"}
 LANGUAGES = {"auto": "Automatisch erkennen", "de": "Deutsch", "en": "Englisch", "fr": "Französisch",
@@ -167,6 +167,8 @@ class VoiceManager:
                    "--language", "" if m["english_only"] else str(s["voice_language"] or "de"),
                    "--hotkey", str(s["voice_hotkey"] or "off"), "--mode", str(s["voice_mode"] or "hold"),
                    "--words", str(s["voice_words"] or "")[:800], "--app-url", f"http://{WEB_HOST}:{WEB_PORT}"]
+            if s["voice_translate"]:
+                cmd += ["--translate-to", str(s["voice_translate_to"] or "en")]
             for flag, key in (("--polish", "voice_polish"), ("--sounds", "voice_sounds"),
                               ("--restore-clipboard", "voice_restore_clipboard")):
                 if s[key]:
@@ -208,13 +210,16 @@ class VoiceManager:
             time.sleep(0.3)
         raise RuntimeError("Die Spracherkennung lädt noch - bitte gleich nochmals versuchen.")
 
-    def transcribe(self, raw: bytes, language: str | None = None) -> dict[str, Any]:
+    def transcribe(self, raw: bytes, language: str | None = None, timestamps: bool = False) -> dict[str, Any]:
         if not self.running():
             self.start()
         self.wait_ready()
-        params = {"language": language} if language else None
+        params = {"language": language} if language else {}
+        if timestamps:
+            params["timestamps"] = "true"
+        timeout = max(300, min(4 * 3600, len(raw) / (4 * 16000) * 5))
         r = httpx.post(f"http://127.0.0.1:{self.port}/transcribe", content=raw, params=params,
-                       headers={"Content-Type": "application/octet-stream"}, timeout=300, trust_env=False)
+                       headers={"Content-Type": "application/octet-stream"}, timeout=timeout, trust_env=False)
         d = r.json()
         if r.status_code != 200:
             raise RuntimeError(d.get("error") or f"Fehler {r.status_code}")

@@ -174,6 +174,15 @@ auf CPU, GPU oder NPU. Nichts geht ins Internet.
   * Drückst du während der Aufnahme eine andere Taste (z. B. Strg+Win+D), wird die Aufnahme verworfen.
 * **Im Chat**: auf 🎤 neben dem Eingabefeld klicken, sprechen, nochmals klicken. Der Browser fragt beim
   ersten Mal, ob er das Mikrofon benutzen darf.
+* **Sprachgespräch**: den Lautsprecher-Knopf neben dem Mikrofon einschalten. LocalAI liest neue Antworten
+  mit einer installierten **lokalen deutschen Stimme** des Betriebssystems vor. Einzelne Antworten lassen
+  sich weiterhin über *Vorlesen* abspielen.
+* **Übersetzen beim Diktieren**: unter *Spracheingabe* aktivieren und eine Zielsprache wählen. Dafür muss ein
+  Chat-Modell geladen sein; die Übersetzung bleibt lokal.
+* **Audio-/Videodateien**: unter *Spracheingabe* eine Datei auswählen und *Transkribieren, zusammenfassen &
+  Protokoll erstellen* starten. Die Tonspur wird lokal mit Whisper/OpenVINO erkannt. Das Transkript und –
+  sofern ein Chat-Modell geladen ist – Zusammenfassung und Protokoll erscheinen in den Einstellungen.
+  Zeitmarken werden als SRT-Untertitel zum Herunterladen angeboten. Maximal 512 MB und zwei Stunden pro Datei.
 * **Eigene Wörter / Namen**: z. B. Firmennamen oder Fachbegriffe, damit sie richtig geschrieben werden.
 * **Text glätten** (optional): Das gerade geladene Chat-Modell entfernt Füllwörter („äh“, „ähm“) und
   setzt Satzzeichen. Das ist langsamer. Sieht die Antwort nicht wie der diktierte Text aus, wird
@@ -588,8 +597,11 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   * SD 1.5: 25 Schritte, 512 × 512
 * **Spracheingabe** (`app/voice.py`, `app/voice_server.py`): eigener Prozess (Port ab 8890) mit
   `openvino_genai.WhisperPipeline` (Sprache, Aufgabe „transcribe“, eigene Wörter als `initial_prompt`).
-  Whisper-Modelle sind OpenVINO-Ordner mit `openvino_encoder_model.xml` + `openvino_decoder_model.xml`.
-  Sie werden in `models/openvino/` gespeichert, aber in *Meine Modelle* ausgeblendet.
+  Für Datei-Transkripte werden Audio-/Videodateien mit `media.audio_pcm16k` dekodiert; segmentweise
+  Zeitmarken erzeugen SRT. Übersetzung und Zusammenfassung laufen optional über ein geladenes Chat-Modell.
+  `app/static/tts.js` nutzt ausschliesslich lokale deutsche Browser-/Betriebssystem-Stimmen. Whisper-Modelle
+  sind OpenVINO-Ordner mit `openvino_encoder_model.xml` + `openvino_decoder_model.xml`. Sie werden in
+  `models/openvino/` gespeichert, aber in *Meine Modelle* ausgeblendet.
   Der Mikrofon-Knopf im Chat nimmt im Browser auf (16 kHz mono) und schickt die Rohdaten an
   `/api/voice/transcribe`. Unter Windows hört der Dienst zusätzlich mit `pynput` auf das Tastenkürzel, nimmt mit
   `sounddevice` auf und fügt per Zwischenablage + Strg+V ein. Danach wird die alte Zwischenablage wiederhergestellt.

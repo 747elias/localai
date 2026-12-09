@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -1938,6 +1939,7 @@ def voice_info() -> dict[str, Any]:
     rec = [dict(r, downloaded=r["repo"] in have, download_state=dl.get(r["repo"])) for r in voice.RECOMMENDED]
     return {"settings": voice.settings(), "status": voice.manager.status(), "models": voice.scan(),
             "recommended": rec, "hotkeys": voice.HOTKEY_LABELS, "languages": voice.LANGUAGES,
+            "translate_languages": TRANSLATION_LANGUAGES,
             "availability": devices.device_availability().get("openvino") or {},
             "default_device": voice.default_device(), "os": "windows" if IS_WINDOWS else "linux"}
 
@@ -1960,6 +1962,8 @@ def voice_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         raise HTTPException(400, "Unbekannter Modus.")
     if "voice_language" in upd and upd["voice_language"] not in voice.LANGUAGES:
         raise HTTPException(400, "Unbekannte Sprache.")
+    if "voice_translate_to" in upd and upd["voice_translate_to"] not in TRANSLATION_LANGUAGES:
+        raise HTTPException(400, "Unbekannte Zielsprache.")
     if upd.get("voice_model") and not voice.get_model(upd["voice_model"]):
         raise HTTPException(404, "Sprachmodell nicht gefunden.")
     config.save(upd)
@@ -1997,6 +2001,149 @@ async def voice_transcribe(request: Request, language: str = "") -> dict[str, An
         return await asyncio.get_running_loop().run_in_executor(None, voice.manager.transcribe, raw, language or None)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, str(exc)) from exc
+
+
+TRANSLATION_LANGUAGES = {k: v for k, v in voice.LANGUAGES.items() if k != "auto"}
+
+
+@app.post("/api/voice/translate")
+async def voice_translate(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    text = str(payload.get("text") or "").strip()
+    target = str(payload.get("target") or "")
+    if not text:
+        raise HTTPException(400, "Kein Diktattext zum Übersetzen.")
+    if len(text) > 20000:
+        raise HTTPException(413, "Der Diktattext ist zu lang zum Übersetzen.")
+    if target not in TRANSLATION_LANGUAGES:
+        raise HTTPException(400, "Unbekannte Zielsprache.")
+    eng = manager.get(chat_only=True)
+    base = eng.base_url() if eng else None
+    if not base:
+        raise HTTPException(503, "Zum Übersetzen zuerst ein Chatmodell laden.")
+    target_name = TRANSLATION_LANGUAGES[target]
+    body = {"messages": [
+        {"role": "system", "content": f"Übersetze den vom Nutzer bereitgestellten Text ins {target_name}. "
+         "Gib nur die Übersetzung aus, ohne Anführungszeichen oder Erklärung. Behalte Bedeutung, Namen und Zahlen bei."},
+        {"role": "user", "content": text},
+    ], "temperature": 0.1, "max_tokens": min(4096, max(128, len(text) * 2)), "stream": False}
+    body.update(thinking_params("off", eng.state))
+    try:
+        async with httpx.AsyncClient(timeout=90, trust_env=False) as client:
+            response = await client.post(base + "/v1/chat/completions", json=body)
+        response.raise_for_status()
+        translated = ((response.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        translated = re.sub(r"(?s)^\s*<think>.*?</think>\s*", "", translated)
+        translated = re.sub(r"</?diktat>", "", translated).strip().strip('"„“')
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        log.warning("Diktat-Übersetzung fehlgeschlagen: %s", exc)
+        raise HTTPException(502, "Die Übersetzung ist fehlgeschlagen.") from exc
+    if not translated:
+        raise HTTPException(502, "Das Chatmodell hat keine Übersetzung geliefert.")
+    return {"text": translated, "translated": True, "target": target}
+
+
+def _srt_time(seconds: float) -> str:
+    millis = max(0, round(seconds * 1000))
+    hours, millis = divmod(millis, 3_600_000)
+    minutes, millis = divmod(millis, 60_000)
+    whole, millis = divmod(millis, 1000)
+    return f"{hours:02}:{minutes:02}:{whole:02},{millis:03}"
+
+
+def _transcript_srt(chunks: list[dict[str, Any]], duration: float | None = None) -> str:
+    lines = []
+    cue = 0
+    for chunk in chunks:
+        text = re.sub(r"\s+", " ", str(chunk.get("text") or "")).strip()
+        try:
+            start, end = float(chunk.get("start") or 0), float(chunk.get("end") or 0)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(502, "Das Sprachmodell hat ungültige Zeitmarken für Untertitel geliefert.") from exc
+        if not text:
+            continue
+        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+            raise HTTPException(502, "Das Sprachmodell hat ungültige Zeitmarken für Untertitel geliefert.")
+        if duration is not None:
+            start, end = min(start, duration), min(end, duration)
+        if end <= start:
+            continue
+        cue += 1
+        lines.extend((str(cue), f"{_srt_time(start)} --> {_srt_time(end)}", text, ""))
+    if not lines:
+        raise HTTPException(502, "Das Sprachmodell hat keine Zeitmarken für Untertitel geliefert.")
+    return "\n".join(lines)
+
+
+@app.post("/api/voice/transcribe-file")
+async def voice_transcribe_file(request: Request, filename: str = "audio", language: str = "") -> dict[str, Any]:
+    """Audio oder Video lokal transkribieren; die Tonspur wird über ffmpeg auf Whisper-PCM umgewandelt."""
+    import tempfile
+
+    max_bytes = 512 * 1024 * 1024
+    size = 0
+    temp_path: Path | None = None
+    suffix = Path(filename).suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+        suffix = ".media"
+    try:
+        with tempfile.NamedTemporaryFile(prefix="localai-transcript-", suffix=suffix, delete=False) as output:
+            temp_path = Path(output.name)
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > max_bytes:
+                    raise HTTPException(413, "Die Audio-/Videodatei darf höchstens 512 MB gross sein.")
+                output.write(chunk)
+        if not size:
+            raise HTTPException(400, "Bitte zuerst eine Audio- oder Videodatei auswählen.")
+        max_audio_seconds = 2 * 3600
+        samples = await asyncio.to_thread(media.audio_pcm16k, temp_path, max_audio_seconds + 1)
+        if samples.size > max_audio_seconds * 16000:
+            raise HTTPException(413, "Audio- und Videodateien dürfen höchstens zwei Stunden lang sein.")
+        if samples.size < 5600:
+            raise HTTPException(400, "Die Datei enthält keine ausreichend lange Tonspur.")
+        result = await asyncio.to_thread(voice.manager.transcribe, samples.tobytes(), language or None, True)
+        text = str(result.get("text") or "").strip()
+        chunks = result.get("chunks") or []
+        duration = float(samples.size) / 16000
+        srt = _transcript_srt(chunks, duration)
+    except HTTPException:
+        raise
+    except (RuntimeError, ValueError, OSError, httpx.HTTPError) as exc:
+        log.exception("Audio-/Videotranskription fehlgeschlagen")
+        raise HTTPException(400, str(exc)) from exc
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+    summary, summary_error = "", ""
+    eng = manager.get(chat_only=True)
+    base = eng.base_url() if eng else None
+    truncated = bool(base and text and len(text) > 24000)
+    if text and base:
+        prompt = ("Erstelle aus dem Transkript eine prägnante Zusammenfassung und ein strukturiertes Protokoll. "
+                  "Trenne die Abschnitte mit den Überschriften 'Zusammenfassung' und 'Protokoll'. "
+                  "Erfinde keine Fakten; markiere unklare Stellen als unklar.")
+        body = {"messages": [{"role": "system", "content": prompt},
+                             {"role": "user", "content": text[:24000]}],
+                "temperature": 0.2, "max_tokens": 2048, "stream": False}
+        body.update(thinking_params("off", eng.state))
+        try:
+            async with httpx.AsyncClient(timeout=180, trust_env=False) as client:
+                response = await client.post(base + "/v1/chat/completions", json=body)
+            response.raise_for_status()
+            summary = ((response.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            summary = re.sub(r"(?s)^\s*<think>.*?</think>\s*", "", summary).strip()
+            if not summary:
+                summary_error = "Das Chatmodell hat keine Zusammenfassung geliefert."
+        except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            log.warning("Transkript-Zusammenfassung fehlgeschlagen: %s", exc)
+            summary_error = "Die Zusammenfassung ist fehlgeschlagen."
+    elif text:
+        summary_error = "Zum Erstellen der Zusammenfassung zuerst ein Chatmodell laden."
+    summary_note = "Die Zusammenfassung verwendet nur die ersten 24 000 Zeichen des Transkripts." \
+        if text and truncated else ""
+    return {"text": text, "srt": srt, "summary": summary, "summary_error": summary_error,
+            "summary_note": summary_note, "audio_seconds": round(duration, 1), "segments": len(chunks)}
 
 
 POLISH_PROMPT = ("Du bist ein Korrektor für diktierten Text. Der Text steht zwischen <diktat> und </diktat>. "
