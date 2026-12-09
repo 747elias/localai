@@ -32,6 +32,7 @@ _lock = threading.RLock()
 _chats: dict[str, dict[str, Any]] = {}
 _state: dict[str, Any] = {"epoch": "", "rev": 0, "deleted": {}}
 _finished: dict[str, dict[str, Any]] = {}  # job-id -> fertige Antwort (für verspätet gespeicherte Chats)
+_titles: dict[str, tuple[str, str]] = {}  # chat-id -> (alter Titel, automatischer Titel)
 _loaded = False
 
 
@@ -89,8 +90,9 @@ def load() -> None:
         # Server wurde neu gestartet -> laufende Antworten gibt es nicht mehr
         for c in _chats.values():
             changed = False
-            for m in c.get("messages", []):
-                if isinstance(m, dict) and m.get("job"):
+            for lst, i in _slots(c):
+                m = lst[i]
+                if m.get("job"):
                     m.pop("job", None)
                     m.pop("progress", None)
                     m["stopped"] = True
@@ -102,6 +104,23 @@ def load() -> None:
         _save_state()
         _loaded = True
         log.info("%d Chat(s) geladen (data/chats)", len(_chats))
+
+
+def _slots(c: dict[str, Any]) -> list[tuple[list[Any], int]]:
+    """Alle Stellen, an denen eine Antwort stehen kann: die Nachrichten selbst und beim Modellvergleich
+    die einzelnen Antworten (m["answers"])."""
+    out: list[tuple[list[Any], int]] = []
+    msgs = c.get("messages")
+    if not isinstance(msgs, list):
+        return out
+    for i, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            continue
+        out.append((msgs, i))
+        ans = m.get("answers")
+        if isinstance(ans, list):
+            out.extend((ans, k) for k, a in enumerate(ans) if isinstance(a, dict))
+    return out
 
 
 def _order(c: dict[str, Any]) -> float:
@@ -129,12 +148,13 @@ def changes(since: int, epoch: str = "") -> dict[str, Any]:
 def _apply_finished(c: dict[str, Any]) -> None:
     """Hat der Browser eine Antwort noch als „läuft“ gespeichert, die der Server schon fertig hat,
     gilt die fertige Fassung."""
-    msgs = c.get("messages")
-    if not isinstance(msgs, list):
-        return
-    for i, m in enumerate(msgs):
-        if isinstance(m, dict) and m.get("job") and m["job"] in _finished:
-            msgs[i] = dict(_finished[m["job"]])
+    for lst, i in _slots(c):
+        m = lst[i]
+        if m.get("job") and m["job"] in _finished:
+            lst[i] = dict(_finished[m["job"]])
+    t = _titles.get(str(c.get("id")))
+    if t and c.get("title") == t[0]:  # Titel wurde vom Server automatisch gesetzt
+        c["title"] = t[1]
 
 
 def put(cid: str, chat: dict[str, Any]) -> int:
@@ -190,8 +210,9 @@ def import_chats(items: list[dict[str, Any]]) -> int:
             if not isinstance(chat.get("messages", []), list):
                 continue
             c = dict(chat)
-            for m in c.get("messages", []):  # alte, nicht mehr laufende Antworten
-                if isinstance(m, dict) and m.get("job"):
+            for lst, i in _slots(c):  # alte, nicht mehr laufende Antworten
+                m = lst[i]
+                if m.get("job"):
                     m.pop("job", None)
                     m.pop("progress", None)
                     m["stopped"] = True
@@ -223,6 +244,12 @@ def _apply_event(m: dict[str, Any], ev: dict[str, Any]) -> None:
     elif t == "done":
         m["stats"] = ev.get("stats")
         m["stopped"] = ev.get("stopped")
+    elif t == "tool":
+        m.setdefault("tools", []).append({k: ev.get(k) for k in ("name", "args", "result", "error") if k in ev})
+    elif t == "sources":
+        m["sources"] = ev.get("sources") or []
+    elif t == "file":
+        m.setdefault("files_out", []).append({k: ev.get(k) for k in ("name", "url", "size") if k in ev})
     elif t == "error":
         c = m.get("content") or ""
         m["error"] = True
@@ -236,9 +263,11 @@ def finish_job(chat_id: str, jid: str, events: list[str]) -> None:
         c = _chats.get(chat_id)
         msg: dict[str, Any] | None = None
         if c:
-            msg = next((m for m in c.get("messages", []) if isinstance(m, dict) and m.get("job") == jid), None)
+            msg = next((lst[i] for lst, i in _slots(c) if lst[i].get("job") == jid), None)
         base = dict(msg) if msg else {"role": "assistant"}
         base["content"], base["reasoning"] = "", ""
+        for k in ("tools", "sources", "files_out", "error", "stats", "stopped"):
+            base.pop(k, None)
         for raw in events:
             try:
                 ev = json.loads(raw[5:]) if raw.startswith("data:") else None
@@ -259,3 +288,26 @@ def finish_job(chat_id: str, jid: str, events: list[str]) -> None:
             c["updated"] = int(time.time() * 1000)
             _save_chat(c)
             _save_state()
+
+
+def set_title(chat_id: str, old: str, title: str) -> bool:
+    """Automatischer Titel nach der ersten Antwort - nur wenn der Titel noch nicht geändert wurde."""
+    load()
+    with _lock:
+        c = _chats.get(chat_id)
+        if not c or c.get("title") != old:
+            return False
+        _titles[chat_id] = (old, title)
+        c["title"] = title
+        c["rev"] = _bump()
+        c["updated"] = int(time.time() * 1000)
+        _save_chat(c)
+        _save_state()
+        return True
+
+
+def get_chat(chat_id: str) -> dict[str, Any] | None:
+    load()
+    with _lock:
+        c = _chats.get(chat_id)
+        return json.loads(json.dumps(c)) if c else None

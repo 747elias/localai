@@ -1,6 +1,8 @@
 /* Kleiner, sicherer Markdown-Renderer (ohne externe Bibliotheken).
    Unterstuetzt: Codebloecke (```), Inline-Code, Ueberschriften, fett/kursiv/durchgestrichen,
-   Links, Listen (auch verschachtelt, einfach), Zitate, Tabellen, Trennlinien. */
+   Links, Listen (auch verschachtelt, einfach), Zitate, Tabellen, Trennlinien,
+   Formeln ($...$, $$...$$, \(...\), \[...\] - mit KaTeX) und Diagramme (```mermaid - mit Mermaid).
+   KaTeX und Mermaid liegen in vendor/ und werden erst geladen, wenn sie gebraucht werden. */
 (function () {
   "use strict";
 
@@ -8,10 +10,19 @@
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
+  function mathHtml(tex, display) {
+    return `<span class="math${display ? " display" : ""}" data-tex="${esc(tex.trim())}">${esc(tex.trim())}</span>`;
+  }
+
   function inline(text) {
-    // Inline-Code zuerst herausloesen
-    const codes = [];
+    // Inline-Code und Formeln zuerst herausloesen
+    const codes = [], maths = [];
     text = text.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return "\u0000" + (codes.length - 1) + "\u0000"; });
+    const keep = (tex, d) => { maths.push(mathHtml(tex, d)); return "\u0001" + (maths.length - 1) + "\u0001"; };
+    text = text.replace(/\$\$([^$]+?)\$\$/g, (_, t) => keep(t, true));
+    text = text.replace(/\\\[([\s\S]+?)\\\]/g, (_, t) => keep(t, true));
+    text = text.replace(/\\\(([\s\S]+?)\\\)/g, (_, t) => keep(t, false));
+    text = text.replace(/(^|[^\\$\w])\$(?![\s$])([^$\n]+?)(?<![\s\\])\$(?![\w$])/g, (_, p, t) => p + keep(t, false));
     text = esc(text);
     text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t, u) => `<a href="${u}" target="_blank" rel="noopener noreferrer">${t}</a>`);
     text = text.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (_, p, u) => `${p}<a href="${u}" target="_blank" rel="noopener noreferrer">${u}</a>`);
@@ -22,11 +33,15 @@
     text = text.replace(/(^|[^_\w])_([^_\s][^_]*?)_(?!\w)/g, "$1<em>$2</em>");
     text = text.replace(/~~([^~]+)~~/g, "<del>$1</del>");
     text = text.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${esc(codes[+i])}</code>`);
+    text = text.replace(/\u0001(\d+)\u0001/g, (_, i) => maths[+i]);
     return text;
   }
 
   function codeBlock(lang, code, open) {
     const id = "cb" + Math.random().toString(36).slice(2, 9);
+    if (/^mermaid$/i.test(lang || "") && !open) {
+      return `<div class="mermaid-box" data-src="${esc(code)}">` + codeBlock("mermaid (Diagramm)", code, true).replace(" …", "") + "</div>";
+    }
     return `<div class="codeblock"><div class="code-head"><span>${esc(lang || "code")}${open ? " …" : ""}</span>` +
       `<button class="copy" data-copy="${id}">Kopieren</button></div><pre><code id="${id}">${esc(code)}</code></pre></div>`;
   }
@@ -62,6 +77,22 @@
         continue;
       }
       if (/^\s*$/.test(line)) { flush(); i++; continue; }
+      // Formel-Block über mehrere Zeilen: $$ ... $$  bzw.  \[ ... \]
+      const mb = line.match(/^\s*(\$\$|\\\[)(.*)$/);
+      if (mb && !/^\s*\$\$[^$]+\$\$\s*$/.test(line) && !/^\s*\\\[.*\\\]\s*$/.test(line)) {
+        const close = mb[1] === "$$" ? "$$" : "\\]";
+        const buf = [mb[2]];
+        let j = i + 1, found = false;
+        while (j < lines.length) {
+          const k = lines[j].indexOf(close);
+          if (k >= 0) { buf.push(lines[j].slice(0, k)); found = true; break; }
+          buf.push(lines[j]); j++;
+        }
+        if (found) { flush(); out.push(mathHtml(buf.join("\n"), true)); i = j + 1; continue; }
+      }
+      if (/^\s*(\$\$[^$]+\$\$|\\\[.*\\\])\s*$/.test(line)) {
+        flush(); const t = line.trim(); out.push(mathHtml(t.startsWith("$$") ? t.slice(2, -2) : t.slice(2, -2), true)); i++; continue;
+      }
       const h = line.match(/^(#{1,6})\s+(.*)$/);
       if (h) { flush(); const n = Math.min(h[1].length, 4); out.push(`<h${n}>${inline(h[2])}</h${n}>`); i++; continue; }
       if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flush(); out.push("<hr>"); i++; continue; }
@@ -115,6 +146,65 @@
 
   window.renderMarkdown = render;
   window.escapeHtml = esc;
+
+  // ---- Formeln und Diagramme nachträglich darstellen (lädt KaTeX/Mermaid beim ersten Bedarf)
+  const VENDOR = { katex: "vendor/katex-0.19.1/", mermaid: "vendor/mermaid-11.17.2/" };
+  const loading = {};
+  function loadScript(src, css) {
+    if (loading[src]) return loading[src];
+    if (css) { const l = document.createElement("link"); l.rel = "stylesheet"; l.href = css; document.head.appendChild(l); }
+    loading[src] = new Promise((res, rej) => {
+      const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => { delete loading[src]; rej(new Error(src)); };
+      document.head.appendChild(s);
+    });
+    return loading[src];
+  }
+  const mermaidCache = new Map();
+  let mermaidN = 0;
+  async function enhance(root, opts) {
+    if (!root) return;
+    const maths = root.querySelectorAll(".math:not(.done)");
+    if (maths.length) {
+      try {
+        if (!window.katex) await loadScript(VENDOR.katex + "katex.min.js", VENDOR.katex + "katex.min.css");
+        maths.forEach(el => {
+          if (el.classList.contains("done") || !el.isConnected) return;
+          try {
+            el.innerHTML = window.katex.renderToString(el.dataset.tex, { displayMode: el.classList.contains("display"), throwOnError: false, strict: "ignore", output: "htmlAndMathml" });
+          } catch (e) { /* Formel bleibt als Text stehen */ }
+          el.classList.add("done");
+        });
+      } catch (e) { /* KaTeX nicht ladbar -> Formeln bleiben als Text */ }
+    }
+    const boxes = (opts && opts.diagrams === false) ? [] : root.querySelectorAll(".mermaid-box:not(.done)");
+    if (boxes.length) {
+      try {
+        if (!window.mermaid) {
+          await loadScript(VENDOR.mermaid + "mermaid.min.js");
+          window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: "default", fontFamily: "inherit" });
+        }
+        for (const box of boxes) {
+          if (box.classList.contains("done") || !box.isConnected) continue;
+          box.classList.add("done");
+          const src = box.dataset.src;
+          let svg = mermaidCache.get(src);
+          if (!svg) {
+            try { svg = (await window.mermaid.render("mmd" + (++mermaidN), src)).svg; mermaidCache.set(src, svg); }
+            catch (e) { svg = null; document.querySelectorAll('[id^="dmmd"]').forEach(n => n.remove()); }
+          }
+          if (svg && box.isConnected) {
+            const d = document.createElement("div"); d.className = "mermaid"; d.innerHTML = svg;
+            box.insertBefore(d, box.firstChild);
+            const cb = box.querySelector(".codeblock"); if (cb) cb.classList.add("hidden");
+            const t = document.createElement("button"); t.className = "mermaid-toggle"; t.type = "button"; t.textContent = "Quelltext anzeigen";
+            t.addEventListener("click", () => { cb.classList.toggle("hidden"); t.textContent = cb.classList.contains("hidden") ? "Quelltext anzeigen" : "Quelltext ausblenden"; });
+            box.appendChild(t);
+          }
+        }
+      } catch (e) { /* Mermaid nicht ladbar -> Quelltext bleibt sichtbar */ }
+    }
+  }
+  window.enhanceRich = enhance;
 
   document.addEventListener("click", (ev) => {
     const btn = ev.target.closest("button.copy[data-copy]");

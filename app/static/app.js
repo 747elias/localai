@@ -88,7 +88,7 @@
     document.title = TABS[tab] + " – LocalAI";
     if (tab === "models") loadModels();
     if (tab === "hub") { if (!S.recommendedLoaded) loadRecommended(); if (!S.searchedOnce) doSearch(); }
-    if (tab === "settings") { loadSystem(); loadSettings(); loadLan(); loadLogs(); loadVoice(); renderLook(); if (S.selfupdate) renderVersion(S.selfupdate); else checkUpdate(false); }
+    if (tab === "settings") { loadSystem(); loadSettings(); loadLan(); loadLogs(); loadVoice(); renderLook(); loadAssistants(); loadMemory(); if (S.selfupdate) renderVersion(S.selfupdate); else checkUpdate(false); }
     if (tab === "chat") { updateThinkHint(); renderChatList(); renderMessages(); if (!TOUCH) setTimeout(() => $("#input").focus(), 50); }
     if (S.tab !== tab) { $("main").scrollTop = 0; if (tab === "settings") setTimeout(() => $("main").dispatchEvent(new Event("scroll")), 0); }
     S.tab = tab;
@@ -210,7 +210,7 @@
     if (!confirmBox("Wirklich ALLES stoppen?\n\nAlle Modelle, laufenden Downloads und der Webserver werden beendet.\nUnterbrochene Downloads laufen beim nächsten Start automatisch weiter.\nZum Neustarten danach " + START() + " ausführen.")) return;
     try { await api("/api/shutdown", { body: {} }); } catch (e) { /* Server evtl. schon weg */ }
     S.stopped = true;
-    Object.values(S.gen).forEach(g => { g.userStopped = true; if (g.abort) g.abort.abort(); });
+    Object.values(S.gen).forEach(g => abortGen(g));
     $("#stoppedOverlay").classList.remove("hidden");
     $("#statusDot").className = "dot";
     $("#statusText").textContent = "Alles gestoppt";
@@ -802,7 +802,11 @@
   }
   $("#moreBtn").addEventListener("click", () => doSearch(true));
 
-  function openModal(title, html) { $("#modalTitle").textContent = title; $("#modalBody").innerHTML = html; $("#modal").classList.remove("hidden"); }
+  function openModal(title, html, narrow) {
+    $("#modalTitle").textContent = title; $("#modalBody").innerHTML = html;
+    $("#modal .modal-box").classList.toggle("narrow", !!narrow);
+    $("#modal").classList.remove("hidden");
+  }
   function closeModal() { $("#modal").classList.add("hidden"); }
   $("#modalClose").addEventListener("click", closeModal);
   $("#modal").addEventListener("click", (e) => { if (e.target.id === "modal") closeModal(); });
@@ -1034,7 +1038,7 @@
     for (const id of d.deleted || []) {
       const i = S.chats.findIndex(c => c.id === id);
       if (i < 0) continue;
-      if (S.gen[id]) { const g = S.gen[id]; g.userStopped = true; if (g.abort) g.abort.abort(); }
+      if (S.gen[id]) abortGen(S.gen[id]);
       S.chats.splice(i, 1); delete S.synced[id]; S.dirty.delete(id);
       listChanged = true;
     }
@@ -1050,47 +1054,200 @@
   }
   const TOUCH = window.matchMedia("(pointer: coarse)").matches && !window.matchMedia("(pointer: fine)").matches;
   function currentChat() { return S.chats.find(c => c.id === S.activeChat) || null; }
-  function newChat() {
+  const visibleChats = () => S.chats.filter(c => !window.LAI_profileFilter || window.LAI_profileFilter(c));
+  function newChat(opts) {
     const c = { id: "c" + Date.now().toString(36), title: "Neuer Chat", created: Date.now(), messages: [] };
+    const cur = currentChat();
+    c.assistant = (opts && opts.assistant) || LS.get("lastAssistant", "standard");
+    if (opts && opts.folder) c.folder = opts.folder;
+    if (window.LAI_profileId) c.profile = window.LAI_profileId();
+    if (cur && cur.compare && !cur.messages.length) c.compare = cur.compare;
     S.chats.unshift(c); S.activeChat = c.id; saveChats(c); renderChatList(); renderMessages();
-    $("#input").focus();
+    if (!TOUCH) $("#input").focus();
     return c;
   }
-  $("#newChatBtn").addEventListener("click", () => { newChat(); closeChatList(); });
-  // Handy: Chat-Liste ist eingeklappt und wird über "☰ Chats" geöffnet
+  $("#newChatBtn").addEventListener("click", () => {
+    const cur = currentChat();
+    if (cur && !cur.messages.length) { closeChatList(); if (!TOUCH) $("#input").focus(); return; }  // schon ein leerer Chat offen
+    newChat(); closeChatList();
+  });
+  // Handy: Chat-Liste ist eingeklappt und wird über den Knopf oben links geöffnet
   function closeChatList() { $(".chat-layout").classList.remove("list-open"); }
   $("#chatListBtn").addEventListener("click", () => $(".chat-layout").classList.toggle("list-open"));
 
+  // ---- Kleines Menü (… an Chats und Nachrichten)
+  function openMenu(anchor, items) {
+    closeMenu();
+    const m = document.createElement("div");
+    m.className = "menu"; m.id = "popMenu";
+    m.innerHTML = items.map((it, i) => it === "-" ? "<hr>" : `<button type="button" data-i="${i}" class="${it.danger ? "danger" : ""}">${it.icon ? ic(it.icon, "sm") : ""}<span>${esc(it.label)}</span></button>`).join("");
+    document.body.appendChild(m);
+    const r = anchor.getBoundingClientRect(), mw = m.offsetWidth, mh = m.offsetHeight;
+    m.style.left = Math.max(8, Math.min(r.right - mw, innerWidth - mw - 8)) + "px";
+    m.style.top = (r.bottom + 4 + mh > innerHeight ? Math.max(8, r.top - mh - 4) : r.bottom + 4) + "px";
+    m.addEventListener("click", (ev) => {
+      const b = ev.target.closest("button[data-i]"); if (!b) return;
+      closeMenu(); items[+b.dataset.i].run();
+    });
+    setTimeout(() => document.addEventListener("click", closeMenuOutside, true), 0);
+  }
+  function closeMenuOutside(ev) { if (!ev.target.closest("#popMenu")) closeMenu(); }
+  function closeMenu() { const m = $("#popMenu"); if (m) m.remove(); document.removeEventListener("click", closeMenuOutside, true); }
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") closeMenu(); });
+
+  // ---- Chat-Liste: angeheftet, Ordner, übrige Chats; Suche über alle Chats
+  const folderOpen = LS.get("folderOpen", {});
+  function folders() {
+    const set = new Set(LS.get("folders", []));
+    visibleChats().forEach(c => { if (c.folder) set.add(c.folder); });
+    return [...set].sort((a, b) => a.localeCompare(b, "de"));
+  }
+  function chatItemHtml(c, extra) {
+    return `<div class="chat-item ${c.id === S.activeChat ? "active" : ""}" data-id="${c.id}">
+        ${c.pinned ? `<span class="pin">${ic("pin", "sm")}</span>` : ""}
+        <span class="t" title="${esc(c.title)}">${S.gen[c.id] ? '<span class="spinner" title="Antwort läuft"></span> ' : ""}${esc(c.title)}</span>
+        <button data-act="menu" title="Mehr …">${ic("ellipsis", "sm")}</button>
+      </div>${extra || ""}`;
+  }
+  function searchText(m) {
+    if (m.kind === "compare") return (m.answers || []).map(a => a.content || "").join(" ");
+    return [m.content || "", m.prompt || ""].join(" ");
+  }
   function renderChatList() {
     const box = $("#chatList");
     if (!S.chatsLoaded) { box.innerHTML = '<div class="muted small-text" style="padding:6px"><span class="spinner"></span> Chats werden geladen …</div>'; return; }
-    box.innerHTML = S.chats.map(c => `
-      <div class="chat-item ${c.id === S.activeChat ? "active" : ""}" data-id="${c.id}">
-        <span class="t" title="${esc(c.title)}">${S.gen[c.id] ? '<span class="spinner" title="Antwort läuft"></span> ' : ""}${esc(c.title)}</span>
-        <button data-act="ren" title="Umbenennen">${ic("pencil", "sm")}</button><button data-act="del" title="Löschen">${ic("trash-2", "sm")}</button>
-      </div>`).join("") || '<div class="muted small-text" style="padding:6px">Noch keine Chats.</div>';
-    $$(".chat-item", box).forEach(el => el.addEventListener("click", (ev) => {
-      const id = el.dataset.id, btn = ev.target.closest("button[data-act]"), act = btn && btn.dataset.act;
-      const c = S.chats.find(x => x.id === id);
-      if (act === "ren") {
-        const t = window.prompt("Neuer Name für den Chat:", c.title);
-        if (t && t.trim()) { c.title = t.trim().slice(0, 80); saveChats(c); renderChatList(); renderMessages(); }
-        return;
+    const q = ($("#chatSearch").value || "").trim().toLowerCase();
+    const list = visibleChats();
+    if (q) {
+      const hits = [];
+      for (const c of list) {
+        let snip = "";
+        if (!c.title.toLowerCase().includes(q)) {
+          const m = c.messages.find(x => searchText(x).toLowerCase().includes(q));
+          if (!m) continue;
+          const t = searchText(m), k = t.toLowerCase().indexOf(q);
+          snip = (k > 30 ? "…" : "") + t.slice(Math.max(0, k - 30), k + q.length + 50).replace(/\s+/g, " ");
+        }
+        hits.push(chatItemHtml(c, snip ? `<div class="chat-hit" data-id="${c.id}">${hl(snip, q)}</div>` : ""));
       }
-      if (act === "del") {
-        if (!confirmBox(`Chat „${c.title}“ löschen?`)) return;
-        if (S.gen[id]) stopGeneration(id);
-        const imgs = c.messages.filter(m => m.image_url || m.video_url).map(m => m.image_url || m.video_url);
-        if (imgs.length) api("/api/images/delete", { body: { names: imgs } }).catch(() => {});
-        S.chats = S.chats.filter(x => x.id !== id);
-        deleteChatRemote(id);
-        if (S.activeChat === id) S.activeChat = S.chats[0] ? S.chats[0].id : null;
-        LS.set("activeChat", S.activeChat); renderChatList(); renderMessages();
-        return;
-      }
-      S.activeChat = id; LS.set("activeChat", id); renderChatList(); renderMessages(); closeChatList();
-    }));
+      box.innerHTML = hits.length ? `<div class="chat-group">${hits.length} Treffer</div>` + hits.join("") : '<div class="muted small-text" style="padding:8px">Nichts gefunden.</div>';
+      return;
+    }
+    const pinned = list.filter(c => c.pinned);
+    const fl = folders();
+    let html = "";
+    if (pinned.length) html += `<div class="chat-group">${ic("pin", "sm")} Angeheftet</div>` + pinned.map(c => chatItemHtml(c)).join("");
+    for (const f of fl) {
+      const items = list.filter(c => c.folder === f && !c.pinned);
+      const open = folderOpen[f] !== false;
+      html += `<div class="chat-group folder" data-folder="${esc(f)}">${ic(open ? "folder-open" : "folder", "sm")} <span class="fname">${esc(f)}</span> <span class="muted">${items.length}</span>
+        <button type="button" data-fact="menu" title="Ordner …">${ic("ellipsis", "sm")}</button></div>`;
+      if (open) html += items.map(c => chatItemHtml(c)).join("") || '<div class="muted small-text" style="padding:2px 10px 6px">leer – Chats über „…“ hierher verschieben</div>';
+    }
+    const rest = list.filter(c => !c.pinned && !c.folder);
+    if (rest.length) html += (pinned.length || fl.length ? `<div class="chat-group">${ic("message-square", "sm")} Chats</div>` : "") + rest.map(c => chatItemHtml(c)).join("");
+    box.innerHTML = html || '<div class="muted small-text" style="padding:6px">Noch keine Chats.</div>';
   }
+  function hl(text, q) {
+    const t = esc(text), k = text.toLowerCase().indexOf(q);
+    if (k < 0) return t;
+    return esc(text.slice(0, k)) + "<mark>" + esc(text.slice(k, k + q.length)) + "</mark>" + esc(text.slice(k + q.length));
+  }
+  $("#chatSearch").addEventListener("input", renderChatList);
+  $("#chatSearch").addEventListener("keydown", (ev) => { if (ev.key === "Escape") { $("#chatSearch").value = ""; renderChatList(); } });
+
+  function openChat(id, query) {
+    S.activeChat = id; LS.set("activeChat", id); renderChatList(); renderMessages(); closeChatList();
+    if (query) {  // Suchtreffer anzeigen
+      const q = query.toLowerCase();
+      const el = $$("#messages .msg").find(n => n.textContent.toLowerCase().includes(q));
+      if (el) { el.scrollIntoView({ block: "center" }); el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 2200); }
+    }
+  }
+  $("#chatList").addEventListener("click", (ev) => {
+    const fh = ev.target.closest(".chat-group.folder");
+    if (fh) {
+      const f = fh.dataset.folder;
+      if (ev.target.closest("[data-fact]")) { folderMenu(ev.target.closest("[data-fact]"), f); return; }
+      folderOpen[f] = folderOpen[f] === false; LS.set("folderOpen", folderOpen); renderChatList(); return;
+    }
+    const hit = ev.target.closest(".chat-hit");
+    const el = hit ? $(`.chat-item[data-id="${hit.dataset.id}"]`, $("#chatList")) : ev.target.closest(".chat-item");
+    if (!el) return;
+    const id = el.dataset.id, c = S.chats.find(x => x.id === id);
+    if (!c) return;
+    const btn = ev.target.closest("button[data-act]");
+    if (btn) { chatMenu(btn, c); return; }
+    openChat(id, ($("#chatSearch").value || "").trim());
+  });
+
+  function renameChat(c) {
+    const t = window.prompt("Neuer Name für den Chat:", c.title);
+    if (t && t.trim()) { c.title = t.trim().slice(0, 80); saveChats(c); renderChatList(); renderMessages(); }
+  }
+  function deleteChat(c) {
+    if (!confirmBox(`Chat „${c.title}“ löschen?`)) return;
+    const id = c.id;
+    if (S.gen[id]) stopGeneration(id);
+    const media = [];
+    const walk = (msgs) => (msgs || []).forEach(m => {
+      if (m.image_url || m.video_url) media.push(m.image_url || m.video_url);
+      (m.vers || []).forEach(v => { if (v) { if (v.m && (v.m.image_url || v.m.video_url)) media.push(v.m.image_url || v.m.video_url); walk(v.tail); } });
+    });
+    walk(c.messages);
+    if (media.length) api("/api/images/delete", { body: { names: media } }).catch(() => {});
+    S.chats = S.chats.filter(x => x.id !== id);
+    deleteChatRemote(id);
+    if (S.activeChat === id) S.activeChat = visibleChats()[0] ? visibleChats()[0].id : null;
+    LS.set("activeChat", S.activeChat); renderChatList(); renderMessages();
+  }
+  function moveToFolder(c) {
+    const fl = folders();
+    const body = `<p class="muted small-text">Ordner wählen oder neuen Namen eingeben:</p>
+      <div class="folder-pick">${fl.map(f => `<button type="button" class="chip ${c.folder === f ? "active" : ""}" data-f="${esc(f)}">${ic("folder", "sm")} ${esc(f)}</button>`).join("")}
+      ${c.folder ? `<button type="button" class="chip" data-f="">${ic("x", "sm")} Aus dem Ordner nehmen</button>` : ""}</div>
+      <form class="search-row" id="folderForm" style="margin-top:12px"><input id="folderName" placeholder="Neuer Ordner, z. B. Arbeit" autocomplete="off"><button class="btn primary">Verschieben</button></form>`;
+    openModal(`„${c.title}“ in Ordner verschieben`, body, true);
+    const set = (f) => { if (f) c.folder = f; else delete c.folder; if (f) { folderOpen[f] = true; LS.set("folderOpen", folderOpen); } saveChats(c); renderChatList(); closeModal(); };
+    $$("#modalBody [data-f]").forEach(b => b.addEventListener("click", () => set(b.dataset.f)));
+    $("#folderForm").addEventListener("submit", (ev) => { ev.preventDefault(); const f = $("#folderName").value.trim().slice(0, 40); if (f) set(f); });
+    setTimeout(() => $("#folderName").focus(), 50);
+  }
+  function chatMenu(anchor, c) {
+    openMenu(anchor, [
+      { icon: "pencil", label: "Umbenennen", run: () => renameChat(c) },
+      { icon: c.pinned ? "pin-off" : "pin", label: c.pinned ? "Lösen" : "Anheften", run: () => { c.pinned = !c.pinned; if (!c.pinned) delete c.pinned; saveChats(c); renderChatList(); } },
+      { icon: "folder", label: c.folder ? "Ordner ändern …" : "In Ordner verschieben …", run: () => moveToFolder(c) },
+      "-",
+      { icon: "file-down", label: "Exportieren: Markdown", run: () => exportChat(c, "md") },
+      { icon: "file-text", label: "Exportieren: Word", run: () => exportChat(c, "docx") },
+      { icon: "file-down", label: "Exportieren: PDF (Drucken)", run: () => exportChat(c, "pdf") },
+      "-",
+      { icon: "trash-2", label: "Löschen", danger: true, run: () => deleteChat(c) },
+    ]);
+  }
+  function folderMenu(anchor, f) {
+    openMenu(anchor, [
+      { icon: "square-pen", label: "Neuer Chat in diesem Ordner", run: () => { newChat({ folder: f }); closeChatList(); } },
+      { icon: "pencil", label: "Ordner umbenennen", run: () => {
+        const n = (window.prompt("Neuer Name für den Ordner:", f) || "").trim().slice(0, 40);
+        if (!n || n === f) return;
+        S.chats.forEach(c => { if (c.folder === f) { c.folder = n; saveChats(c); } });
+        LS.set("folders", LS.get("folders", []).map(x => x === f ? n : x)); renderChatList();
+      } },
+      { icon: "trash-2", label: "Ordner auflösen (Chats bleiben)", danger: true, run: () => {
+        S.chats.forEach(c => { if (c.folder === f) { delete c.folder; saveChats(c); } });
+        LS.set("folders", LS.get("folders", []).filter(x => x !== f)); renderChatList();
+      } },
+    ]);
+  }
+  $("#newFolderBtn").addEventListener("click", () => {
+    const n = (window.prompt("Name des neuen Ordners:") || "").trim().slice(0, 40);
+    if (!n) return;
+    const fl = LS.get("folders", []); if (!fl.includes(n)) fl.push(n); LS.set("folders", fl);
+    folderOpen[n] = true; LS.set("folderOpen", folderOpen); renderChatList();
+    toast(`Ordner „${n}“ angelegt – Chats über „…“ → „In Ordner verschieben“ hineinlegen.`, "ok");
+  });
 
   function splitThink(text) {
     // <think>...</think> aus dem Antworttext herausloesen (z. B. Qwen3 über OpenVINO)
@@ -1102,30 +1259,127 @@
     return { think, rest, open: false };
   }
 
-  function msgHtml(msg, streaming) {
-    if (msg.role === "user") {
-      const imgs = msgImages(msg);
-      const img = imgs.length ? `<div class="msg-imgs">${imgs.map(u => `<img src="${u}" alt="Bild">`).join("")}</div>` : "";
-      const files = (msg.files || []).length ? `<div class="msg-files">${msg.files.map(f => `<span class="msg-file" title="${esc(fmtNum(f.chars || (f.text || "").length))} Zeichen${f.truncated ? " (gekürzt)" : ""}">📄 ${esc(f.name)}</span>`).join("")}</div>` : "";
-      return `<div class="msg user">${img}${files}${esc(msg.content)}</div>`;
+  // ---- Schnellbefehle (/übersetzen, /zusammenfassen …)
+  const CMDS = [
+    { c: "übersetzen", d: "Text übersetzen – z. B. /übersetzen französisch …", arg: true, p: (t, a) => `Übersetze den folgenden Text ${langTarget(a)}. Gib nur die Übersetzung aus, ohne Erklärungen.\n\n${t}` },
+    { c: "zusammenfassen", d: "Kurz zusammenfassen", p: (t) => `Fasse den folgenden Text kurz und klar zusammen. Nenne die wichtigsten Punkte.\n\n${t}` },
+    { c: "korrigieren", d: "Rechtschreibung und Grammatik korrigieren", p: (t) => `Korrigiere Rechtschreibung, Grammatik und Zeichensetzung im folgenden Text (Schweizer Schreibweise, „ss“ statt „ß“). Gib nur den korrigierten Text aus.\n\n${t}` },
+    { c: "erklären", d: "Einfach erklären", p: (t) => `Erkläre einfach und verständlich, mit einem Beispiel:\n\n${t}` },
+    { c: "stichpunkte", d: "In Stichpunkte umwandeln", p: (t) => `Fasse den folgenden Text in prägnanten Stichpunkten zusammen.\n\n${t}` },
+    { c: "kürzer", d: "Kürzer formulieren", p: (t) => `Formuliere den folgenden Text deutlich kürzer, ohne Wichtiges wegzulassen. Gib nur den neuen Text aus.\n\n${t}` },
+    { c: "formell", d: "Höflich und formell umformulieren", p: (t) => `Formuliere den folgenden Text höflich und formell um. Gib nur den neuen Text aus.\n\n${t}` },
+    { c: "locker", d: "Locker und freundlich umformulieren", p: (t) => `Formuliere den folgenden Text locker und freundlich um. Gib nur den neuen Text aus.\n\n${t}` },
+    { c: "email", d: "Aus Stichworten eine E-Mail schreiben", p: (t) => `Schreibe aus den folgenden Stichworten eine gut formulierte E-Mail mit Betreffzeile.\n\n${t}` },
+    { c: "merken", d: "Etwas im Gedächtnis speichern – z. B. /merken Ich heisse Anna", local: true },
+    { c: "neu", d: "Neuen Chat beginnen", local: true },
+  ];
+  const LANGS = { englisch: "Englische", deutsch: "Deutsche", französisch: "Französische", franzoesisch: "Französische", italienisch: "Italienische", spanisch: "Spanische", portugiesisch: "Portugiesische", niederländisch: "Niederländische", russisch: "Russische", türkisch: "Türkische", polnisch: "Polnische", chinesisch: "Chinesische", japanisch: "Japanische", arabisch: "Arabische", ukrainisch: "Ukrainische", schweizerdeutsch: "Schweizerdeutsche", griechisch: "Griechische", schwedisch: "Schwedische", koreanisch: "Koreanische" };
+  function langTarget(a) {
+    if (!a) return "ins Englische (ist er schon Englisch: ins Deutsche)";
+    const k = a.toLowerCase();
+    return LANGS[k] ? `ins ${LANGS[k]}` : `in die Sprache „${a}“`;
+  }
+  function parseCmd(text) {
+    const m = text.match(/^\/([\wäöüÄÖÜ]+)(?:[ \t]+([\s\S]*))?$/);
+    if (!m) return null;
+    const cmd = CMDS.find(x => x.c === m[1].toLowerCase());
+    if (!cmd) return null;
+    let rest = (m[2] || "").trim(), arg = "";
+    if (cmd.arg) {
+      const w = rest.match(/^([\wäöüÄÖÜ-]+)(?:[ \t:]+|\n|$)([\s\S]*)$/);
+      if (w && LANGS[w[1].toLowerCase()]) { arg = w[1]; rest = w[2].trim(); }
     }
-    if (msg.kind === "image") return imageMsgHtml(msg, streaming);
+    return { cmd, arg, rest };
+  }
+  function cmdPrompt(m, prev) {
+    const cmd = CMDS.find(x => x.c === m.cmd);
+    if (!cmd || !cmd.p) return m.content;
+    return cmd.p(m.content || prev || "", m.cmdArg || "");
+  }
+
+  // ---- Versionen: Nachricht bearbeiten oder Antwort neu erzeugen legt eine neue Version an; man kann blättern.
+  function snapMsg(m) { const o = {}; for (const k in m) if (k !== "vers" && k !== "vi") o[k] = m[k]; return JSON.parse(JSON.stringify(o)); }
+  function newVersion(c, i, fields) {
+    const m = c.messages[i];
+    const cur = { m: snapMsg(m), tail: c.messages.slice(i + 1) };
+    if (!m.vers) { m.vers = [cur]; m.vi = 0; } else m.vers[m.vi] = cur;
+    c.messages.length = i + 1;
+    for (const k of Object.keys(m)) if (k !== "vers" && k !== "vi") delete m[k];
+    Object.assign(m, fields);
+    m.vers.push(null); m.vi = m.vers.length - 1;
+    return m;
+  }
+  function switchVersion(c, i, k) {
+    const m = c.messages[i];
+    if (!m.vers || k < 0 || k >= m.vers.length || k === m.vi || !m.vers[k]) return;
+    m.vers[m.vi] = { m: snapMsg(m), tail: c.messages.slice(i + 1) };
+    const v = m.vers[k];
+    for (const key of Object.keys(m)) if (key !== "vers" && key !== "vi") delete m[key];
+    Object.assign(m, JSON.parse(JSON.stringify(v.m)));
+    c.messages.length = i + 1; c.messages.push(...v.tail);
+    m.vi = k;
+    saveChats(c); renderMessages();
+  }
+  function verNav(m, i) {
+    if (!m.vers || m.vers.length < 2) return "";
+    return `<span class="vnav"><button type="button" data-act="vprev" data-i="${i}" title="Vorherige Version" ${m.vi ? "" : "disabled"}>${ic("chevron-left", "sm")}</button>
+      <span class="ver">${m.vi + 1} / ${m.vers.length}</span>
+      <button type="button" data-act="vnext" data-i="${i}" title="Nächste Version" ${m.vi < m.vers.length - 1 ? "" : "disabled"}>${ic("chevron-right", "sm")}</button></span>`;
+  }
+
+  function statsHtml(msg, noModel) {
+    if (!msg.stats) return msg.stopped ? `<div class="stats"><span>${msg.interrupted ? "(unterbrochen – der Server wurde neu gestartet)" : "(gestoppt)"}</span></div>` : "";
+    const s = msg.stats;
+    return `<div class="stats">${s.ttft != null ? `<span title="Zeit bis zum ersten Wort">${ic("clock", "sm")} ${s.ttft.toFixed(2).replace(".", ",")} s</span>` : ""}
+      ${s.tps ? `<span title="Geschwindigkeit">${ic("zap", "sm")} ${s.tps.toFixed(1).replace(".", ",")} Tokens/s</span>` : ""}<span>${fmtNum(s.tokens)} Tokens</span>
+      ${msg.model && !noModel ? `<span>${esc(msg.model)}</span>` : ""}${msg.stopped ? "<span>(gestoppt)</span>" : ""}</div>`;
+  }
+  function answerBody(msg, streaming) {
     const sp = splitThink(msg.content || "");
     const think = (msg.reasoning || "") + sp.think;
     const thinkOpen = streaming && (!sp.rest || sp.open);
     const thinkHtml = think.trim() ? `<details class="think" ${thinkOpen ? "open" : ""}><summary>Gedankengang${thinkOpen ? " …" : ""}</summary><div class="think-body">${esc(think.trim())}</div></details>` : "";
+    const tools = (msg.tools || []).map(t => `<details class="tool-call"><summary>${ic(TOOL_ICONS[t.name] || "wrench", "sm")} ${esc(TOOL_NAMES[t.name] || t.name)}${t.error ? " – Fehler" : ""}</summary><pre>${esc(typeof t.args === "string" ? t.args : JSON.stringify(t.args || {}, null, 1))}\n→ ${esc(String(t.error || t.result || "").slice(0, 4000))}</pre></details>`).join("");
+    const files = (msg.files_out || []).map(f => `<a class="file-out" href="${esc(f.url)}" download="${esc(f.name)}">${ic("file-down")}<span>${esc(f.name)}</span><span class="muted small-text">${fmtBytes(f.size)}</span></a>`).join("");
+    const src = (msg.sources || []).length ? `<div class="sources">${msg.sources.map((x, k) => `<span class="source" title="${esc(x.snippet || x.url || "")}">${x.url ? `<a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">` : ""}[${k + 1}] ${esc(x.title || x.file || x.url || "Quelle")}${x.page ? `, S. ${x.page}` : ""}${x.url ? "</a>" : ""}</span>`).join("")}</div>` : "";
     const body = window.renderMarkdown(sp.rest);
-    let stats = msg.stopped && !msg.stats ? `<div class="stats"><span>${msg.interrupted ? "(unterbrochen – der Server wurde neu gestartet)" : "(gestoppt)"}</span></div>` : "";
-    if (msg.stats) {
-      const s = msg.stats;
-      stats = `<div class="stats">${s.ttft != null ? `<span>⏱ ${s.ttft.toFixed(2).replace(".", ",")} s bis zum ersten Token</span>` : ""}
-        ${s.tps ? `<span>⚡ ${s.tps.toFixed(1).replace(".", ",")} Tokens/s</span>` : ""}<span>${fmtNum(s.tokens)} Tokens</span>
-        ${msg.model ? `<span>${esc(msg.model)}</span>` : ""}${msg.stopped ? "<span>(gestoppt)</span>" : ""}</div>`;
-    }
-    return `<div class="msg assistant ${msg.error ? "error" : ""}"><div class="body md ${streaming ? "cursor" : ""}">${thinkHtml}${body || (streaming ? "" : "<i class='muted'>(leere Antwort)</i>")}</div>${stats}</div>`;
+    return `${tools}${thinkHtml}${body || (streaming ? (tools ? "" : "") : "<i class='muted'>(leere Antwort)</i>")}${files}${src}`;
+  }
+  const TOOL_NAMES = { calculator: "Rechner", datetime: "Datum & Zeit", convert_units: "Einheiten umrechnen", web_search: "Websuche", fetch_page: "Webseite lesen", run_python: "Python ausführen", create_file: "Datei erstellen", search_documents: "Dokumente durchsuchen", remember: "Gedächtnis" };
+  const TOOL_ICONS = { calculator: "calculator", datetime: "clock", convert_units: "sliders-horizontal", web_search: "globe", fetch_page: "globe", run_python: "terminal", create_file: "file-down", search_documents: "library-big", remember: "brain" };
+
+  function msgActions(m, i, kind) {
+    const b = (act, icon, title, label) => `<button type="button" data-act="${act}" data-i="${i}" title="${title}">${ic(icon, "sm")}${label ? `<span>${label}</span>` : ""}</button>`;
+    if (kind === "user") return `<div class="msg-actions">${verNav(m, i)}${b("copy", "copy", "Kopieren")}${b("edit", "pencil", "Bearbeiten und neu senden")}</div>`;
+    if (kind === "image") return `<div class="msg-actions">${verNav(m, i)}${b("regen", "refresh-cw", "Neues Bild mit derselben Beschreibung")}</div>`;
+    return `<div class="msg-actions">${verNav(m, i)}${b("copy", "copy", "Antwort kopieren")}${b("regen", "refresh-cw", "Antwort neu erzeugen")}${b("speak", "volume-2", "Vorlesen")}${b("amenu", "ellipsis", "Mehr: exportieren …")}</div>`;
   }
 
-  function imageMsgHtml(msg, streaming) {
+  function msgHtml(msg, streaming, i) {
+    const attrs = i != null ? ` data-i="${i}"` : "";
+    const live = streaming || !!msg.job;
+    if (msg.role === "user") {
+      const imgs = msgImages(msg);
+      const img = imgs.length ? `<div class="msg-imgs">${imgs.map(u => `<img src="${u}" alt="Bild">`).join("")}</div>` : "";
+      const files = (msg.files || []).length ? `<div class="msg-files">${msg.files.map(f => `<span class="msg-file" title="${esc(fmtNum(f.chars || (f.text || "").length))} Zeichen${f.truncated ? " (gekürzt)" : ""}">${ic("file-text", "sm")} ${esc(f.name)}</span>`).join("")}</div>` : "";
+      const cmd = msg.cmd ? `<span class="cmd-chip">/${esc(msg.cmd)}${msg.cmdArg ? " " + esc(msg.cmdArg) : ""}</span>${msg.content ? " " : `<span class="muted"> (auf die vorherige Antwort)</span>`}` : "";
+      return `<div class="msg user has-actions"${attrs}><div class="ubody">${img}${files}${cmd}${esc(msg.content)}</div>${i != null ? msgActions(msg, i, "user") : ""}</div>`;
+    }
+    if (msg.kind === "image") return imageMsgHtml(msg, live, attrs, i != null && !live ? msgActions(msg, i, "image") : "");
+    if (msg.kind === "compare") {
+      const cols = (msg.answers || []).map((a, k) => {
+        const on = (msg.pick || 0) === k, alive = !!a.job;
+        return `<div class="cmp-col ${on ? "picked" : ""}"><div class="compare-head">${ic("cpu", "sm")} ${esc(a.model || "Modell")}
+          ${!alive && msg.answers.length > 1 ? `<button type="button" class="pick-btn" data-act="pick" data-i="${i}" data-k="${k}" title="Diese Antwort für den weiteren Chat verwenden">${on ? ic("circle-check", "sm") + " gewählt" : "übernehmen"}</button>` : ""}</div>
+          <div class="msg assistant ${a.error ? "error" : ""}"><div class="body md ${alive ? "cursor" : ""}">${answerBody(a, alive)}</div>${statsHtml(a, true)}</div></div>`;
+      }).join("");
+      return `<div class="msg compare-row"${attrs}>${cols}</div>`;
+    }
+    const sum = msg.summary ? `<div class="sum-head">${ic("archive", "sm")} Zusammenfassung des bisherigen Chats – ab hier arbeitet das Modell mit dieser Zusammenfassung statt mit den Nachrichten darüber.</div>` : "";
+    return `<div class="msg assistant ${msg.error ? "error" : ""} ${msg.summary ? "summary" : ""}"${attrs}>${sum}<div class="body md ${live ? "cursor" : ""}">${answerBody(msg, live)}</div>${statsHtml(msg)}${i != null && !live ? msgActions(msg, i, "answer") : ""}</div>`;
+  }
+
+  function imageMsgHtml(msg, streaming, attrs, actions) {
     let inner = "";
     if (msg.video_url) {
       const mt = msg.image_meta || {};
@@ -1133,12 +1387,12 @@
       const fname = "localai-" + (msg.prompt || "video").toLowerCase().replace(/[^a-z0-9äöü]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) + (mt.seed != null ? "-" + mt.seed : "") + "." + ext;
       const media = ext === "webp" ? `<img class="gen-img" src="${esc(msg.video_url)}" alt="${esc(msg.prompt || "Video")}">`
         : `<video class="gen-video" src="${esc(msg.video_url)}" controls loop autoplay muted playsinline></video>`;
-      inner = `${media}<div class="gen-img-actions"><a href="${esc(msg.video_url)}" download="${esc(fname)}">⬇ Speichern</a>${mt.seed != null ? `<a href="#" class="reuse-seed" data-seed="${mt.seed}" title="Seed übernehmen: gleiche Beschreibung ergibt wieder dieses Video">🎲 Seed ${mt.seed} übernehmen</a>` : ""}</div>`;
+      inner = `${media}<div class="gen-img-actions"><a href="${esc(msg.video_url)}" download="${esc(fname)}">${ic("download", "sm")} Speichern</a>${mt.seed != null ? `<a href="#" class="reuse-seed" data-seed="${mt.seed}" title="Seed übernehmen: gleiche Beschreibung ergibt wieder dieses Video">${ic("refresh-cw", "sm")} Seed ${mt.seed} übernehmen</a>` : ""}</div>`;
     } else if (msg.image_url) {
       const mt = msg.image_meta || {};
       const fname = "localai-" + (msg.prompt || "bild").toLowerCase().replace(/[^a-z0-9äöü]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) + (mt.seed != null ? "-" + mt.seed : "") + ".png";
       inner = `<a href="${esc(msg.image_url)}" target="_blank" rel="noopener" title="In voller Grösse öffnen"><img class="gen-img" src="${esc(msg.image_url)}" alt="${esc(msg.prompt || "Bild")}" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('i'),{className:'muted',textContent:'(Bild nicht mehr vorhanden)'}))"></a>
-        <div class="gen-img-actions"><a href="${esc(msg.image_url)}" download="${esc(fname)}">⬇ Speichern</a>${mt.seed != null ? `<a href="#" class="reuse-seed" data-seed="${mt.seed}" title="Seed übernehmen: gleiche Beschreibung ergibt wieder dieses Bild – kleine Änderungen an der Beschreibung ergeben ähnliche Bilder">🎲 Seed ${mt.seed} übernehmen</a>` : ""}</div>`;
+        <div class="gen-img-actions"><a href="${esc(msg.image_url)}" download="${esc(fname)}">${ic("download", "sm")} Speichern</a>${mt.seed != null ? `<a href="#" class="reuse-seed" data-seed="${mt.seed}" title="Seed übernehmen: gleiche Beschreibung ergibt wieder dieses Bild – kleine Änderungen an der Beschreibung ergeben ähnliche Bilder">${ic("refresh-cw", "sm")} Seed ${mt.seed} übernehmen</a>` : ""}</div>`;
     } else if (msg.error) {
       inner = window.renderMarkdown(msg.content || "**Fehler**");
     } else if (streaming || msg.job) {
@@ -1159,7 +1413,7 @@
     if (mt.i2i) parts.push(msg.video ? "Bild → Video" : "Bild → Bild");
     if (msg.model) parts.push(esc(msg.model));
     const stats = parts.length && !streaming ? `<div class="stats">${parts.map(x => `<span>${x}</span>`).join("")}</div>` : "";
-    return `<div class="msg assistant ${msg.error ? "error" : ""}"><div class="body">${inner}</div>${stats}</div>`;
+    return `<div class="msg assistant ${msg.error ? "error" : ""}"${attrs || ""}><div class="body">${inner}</div>${stats}${actions || ""}</div>`;
   }
   // „Seed übernehmen“ unter einem erzeugten Bild
   $("#messages").addEventListener("click", (ev) => {
@@ -1175,11 +1429,165 @@
     $("#chatTitle").textContent = c ? c.title : "Chat";
     const box = $("#messages");
     if (!c || !c.messages.length) {
-      box.innerHTML = `<div class="empty">${ic("sparkles", "hero")}<h3>Worüber möchtest du sprechen?</h3><p>Lade ein Modell unter „Meine Modelle“ und schreibe unten eine Nachricht.</p></div>`;
-    } else box.innerHTML = c.messages.map(m => msgHtml(m, false)).join("");
+      const list = S.assistants.length ? S.assistants : [];
+      const cur = c ? c.assistant || "standard" : LS.get("lastAssistant", "standard");
+      box.innerHTML = `<div class="empty chat-empty">${ic("sparkles", "hero")}<h3>Worüber möchtest du sprechen?</h3>
+        <p>Wähle einen Assistenten oder schreibe einfach los. Tipp: <code>/</code> zeigt Schnellbefehle.</p>
+        <div class="asst-cards">${list.map(a => `<button type="button" class="asst-card ${a.id === cur ? "active" : ""}" data-asst="${esc(a.id)}"><span class="ai">${esc(a.icon || "💬")}</span><b>${esc(a.name)}</b><span>${esc(a.description || "")}</span></button>`).join("")}</div></div>`;
+    } else {
+      let sumAt = -1;
+      c.messages.forEach((m, k) => { if (m.summary && !m.error && !m.job) sumAt = k; });
+      box.innerHTML = c.messages.map((m, k) => (k < sumAt ? msgHtml(m, false, k).replace('class="msg ', 'class="msg dim ') : msgHtml(m, false, k))).join("");
+    }
     box.scrollTop = box.scrollHeight;
+    window.enhanceRich(box);
     updateChatAvailability();
+    renderAssistantPicker();
+    renderCompareBar();
   }
+
+  // ---- Aktionen an Nachrichten (Kopieren, Bearbeiten, Neu erzeugen, Versionen, Export …)
+  function copyText(text) {
+    const ok = () => toast("Kopiert.", "ok");
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(ok, () => fallbackCopy(text, ok));
+    else fallbackCopy(text, ok);
+  }
+  function fallbackCopy(text, done) {
+    const ta = document.createElement("textarea"); ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); done(); } catch (e) { toast("Kopieren nicht möglich.", "error"); }
+    ta.remove();
+  }
+  $("#messages").addEventListener("click", (ev) => {
+    const card = ev.target.closest(".asst-card");
+    if (card) { setChatAssistant(card.dataset.asst); return; }
+    const b = ev.target.closest("button[data-act]");
+    if (!b) return;
+    const c = currentChat(); if (!c) return;
+    const i = +b.dataset.i, m = c.messages[i]; if (!m) return;
+    const act = b.dataset.act;
+    if (act === "copy") return copyText(m.role === "user" ? m.content : splitThink(m.content || "").rest);
+    if (S.gen[c.id] && act !== "speak" && act !== "amenu") { toast("Bitte warten, bis die Antwort fertig ist (oder stoppen).", "error"); return; }
+    if (act === "vprev") return switchVersion(c, i, m.vi - 1);
+    if (act === "vnext") return switchVersion(c, i, m.vi + 1);
+    if (act === "edit") return editMessage(c, i, b.closest(".msg"));
+    if (act === "regen") return regenerate(c, i);
+    if (act === "pick") { m.pick = +b.dataset.k; saveChats(c); renderMessages(); return; }
+    if (act === "speak") { if (window.LAI_speak) window.LAI_speak(splitThink(m.content || "").rest, b); else toast("Vorlesen ist noch nicht eingerichtet.", "error"); return; }
+    if (act === "amenu") {
+      const q = c.messages.slice(0, i).reverse().find(x => x.role === "user");
+      const pair = q ? [q, m] : [m];
+      openMenu(b, [
+        { icon: "copy", label: "Als Markdown kopieren", run: () => copyText(splitThink(m.content || "").rest) },
+        { icon: "file-down", label: "Exportieren: Markdown", run: () => exportChat(c, "md", pair) },
+        { icon: "file-text", label: "Exportieren: Word", run: () => exportChat(c, "docx", pair) },
+        { icon: "file-down", label: "Exportieren: PDF (Drucken)", run: () => exportChat(c, "pdf", pair) },
+        "-",
+        { icon: "brain", label: "Etwas daraus merken …", run: () => rememberDialog(splitThink(m.content || "").rest.slice(0, 200)) },
+      ]);
+    }
+  });
+
+  function editMessage(c, i, node) {
+    const m = c.messages[i];
+    const ta = document.createElement("div");
+    ta.className = "msg user msg-edit";
+    ta.innerHTML = `<textarea rows="3"></textarea><div class="row gap"><button type="button" class="btn small" data-x="cancel">Abbrechen</button>
+      <button type="button" class="btn small primary" data-x="save">${ic("send-horizontal", "sm")} Senden</button></div>`;
+    const area = $("textarea", ta);
+    area.value = m.cmd ? `/${m.cmd}${m.cmdArg ? " " + m.cmdArg : ""}${m.content ? " " + m.content : ""}` : m.content;
+    node.replaceWith(ta);
+    area.style.height = Math.min(320, area.scrollHeight + 4) + "px";
+    area.focus();
+    area.addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey && !TOUCH) { ev.preventDefault(); save(); } if (ev.key === "Escape") renderMessages(); });
+    $('[data-x="cancel"]', ta).addEventListener("click", () => renderMessages());
+    $('[data-x="save"]', ta).addEventListener("click", save);
+    function save() {
+      const text = area.value.trim();
+      if (!text) return;
+      const e = chatEngine();
+      if (!e && !(c.compare && compareEngines(c).length >= 2)) { toast("Kein Modell geladen.", "error"); return; }
+      const p = parseCmd(text);
+      const fields = { role: "user", content: p ? p.rest : text };
+      if (p && !p.cmd.local) { fields.cmd = p.cmd.c; if (p.arg) fields.cmdArg = p.arg; }
+      if (m.images) fields.images = m.images;
+      if (m.files) fields.files = m.files;
+      newVersion(c, i, fields);
+      if (e && e.kind === "image") return startImage(c, e, fields.content);
+      return answerNow(c);
+    }
+  }
+  function regenerate(c, i) {
+    const m = c.messages[i];
+    if (m.kind === "compare") return;
+    if (m.kind === "image") {
+      const e = chatEngine();
+      if (!e || e.kind !== "image") { toast("Für ein neues Bild ein Bildmodell laden und im Chat auswählen.", "error"); return; }
+      const prompt = m.prompt || "";
+      newVersion(c, i, { role: "assistant" });
+      return startImage(c, e, prompt, i);
+    }
+    const e = chatEngine();
+    if (!e) { toast("Kein Modell geladen.", "error"); return; }
+    if (e.kind === "image") { toast("Für Textantworten ein Sprachmodell auswählen.", "error"); return; }
+    newVersion(c, i, { role: "assistant", content: "" });
+    return startAnswer(c, e, { at: i });
+  }
+
+  // ---- Export: Markdown, Word, PDF (über den Druckdialog „Als PDF speichern“)
+  function exportMsgs(c, msgs) {
+    const out = [];
+    for (const m of msgs || c.messages) {
+      if (m.role === "user") out.push({ role: "user", label: "Du", markdown: (m.cmd ? `/${m.cmd}${m.cmdArg ? " " + m.cmdArg : ""} ` : "") + (m.content || "") + ((m.files || []).length ? "\n\n" + m.files.map(f => `📄 ${f.name}`).join("\n") : "") });
+      else if (m.kind === "compare") (m.answers || []).forEach(a => out.push({ role: "assistant", label: a.model || "Assistent", markdown: splitThink(a.content || "").rest }));
+      else if (m.kind === "image") out.push({ role: "assistant", label: m.model || "Bild", markdown: m.image_url ? `![${m.prompt || "Bild"}](${location.origin}${m.image_url})` : "(kein Bild)" });
+      else out.push({ role: "assistant", label: (m.summary ? "Zusammenfassung · " : "") + (m.model || "Assistent"), markdown: splitThink(m.content || "").rest });
+    }
+    return out;
+  }
+  function download(blob, name) {
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+  }
+  const fileBase = (t) => (t || "Chat").replace(/[\\/:*?"<>|]+/g, "").trim().slice(0, 60) || "Chat";
+  async function exportChat(c, fmt, msgs) {
+    const secs = exportMsgs(c, msgs);
+    if (!secs.length) { toast("Dieser Chat ist leer.", "error"); return; }
+    const title = c.title || "Chat";
+    if (fmt === "md") {
+      const md = `# ${title}\n\n` + secs.map(s => `**${s.label}:**\n\n${s.markdown}`).join("\n\n---\n\n") + "\n";
+      download(new Blob([md], { type: "text/markdown;charset=utf-8" }), fileBase(title) + ".md");
+    } else if (fmt === "docx") {
+      try {
+        const r = await fetch("/api/export/docx", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title, sections: secs }) });
+        if (!r.ok) throw new Error("Fehler " + r.status);
+        download(await r.blob(), fileBase(title) + ".docx");
+      } catch (e) { toast("Word-Export fehlgeschlagen: " + e.message, "error"); }
+    } else {
+      let pa = $("#printArea");
+      if (!pa) { pa = document.createElement("div"); pa.id = "printArea"; document.body.appendChild(pa); }
+      pa.innerHTML = `<h1>${esc(title)}</h1><p class="pmeta">LocalAI · ${new Date().toLocaleString("de-CH")}</p>` +
+        secs.map(s => `<div class="pmsg ${s.role}"><div class="plabel">${esc(s.label)}</div><div class="md">${s.role === "user" ? esc(s.markdown).replace(/\n/g, "<br>") : window.renderMarkdown(s.markdown)}</div></div>`).join("");
+      await window.enhanceRich(pa);
+      setTimeout(() => window.print(), 150);
+    }
+  }
+  $("#chatMenuBtn").addEventListener("click", (ev) => {
+    const c = currentChat();
+    if (!c) return;
+    openMenu(ev.currentTarget, [
+      { icon: "pencil", label: "Umbenennen", run: () => renameChat(c) },
+      { icon: c.pinned ? "pin-off" : "pin", label: c.pinned ? "Lösen" : "Anheften", run: () => { c.pinned = !c.pinned; if (!c.pinned) delete c.pinned; saveChats(c); renderChatList(); } },
+      { icon: "folder", label: "In Ordner verschieben …", run: () => moveToFolder(c) },
+      { icon: "archive", label: "Bisherigen Chat zusammenfassen", run: () => summarizeChat(c) },
+      "-",
+      { icon: "file-down", label: "Exportieren: Markdown", run: () => exportChat(c, "md") },
+      { icon: "file-text", label: "Exportieren: Word", run: () => exportChat(c, "docx") },
+      { icon: "file-down", label: "Exportieren: PDF (Drucken)", run: () => exportChat(c, "pdf") },
+      "-",
+      { icon: "trash-2", label: "Chat löschen", danger: true, run: () => deleteChat(c) },
+    ]);
+  });
 
   // Welches geladene Modell antwortet in diesem Chat? Pro Chat gemerkt (c.model_id), sonst das zuletzt
   // gewählte bzw. zuletzt benutzte geladene Modell.
@@ -1251,10 +1659,11 @@
     const e = chatEngine();
     const ready = !!e;
     const anyLoading = engList().some(x => x.state === "loading");
-    $("#noModelHint").classList.toggle("hidden", !!ready || !S.status);
+    const cc = currentChat(), cmpReady = !!(cc && cc.compare && compareEngines(cc).length >= 2);
+    $("#noModelHint").classList.toggle("hidden", !!ready || cmpReady || !S.status);
     if (!ready && anyLoading) { $("#noModelHint").classList.remove("hidden"); $("#noModelHint").innerHTML = '<span class="spinner"></span> Modell wird geladen …'; }
     else $("#noModelHint").innerHTML = 'Kein Modell geladen. Bitte zuerst unter <a href="#models">Meine Modelle</a> ein Modell laden' +
-      ((S.models || []).some(m => m.favorite) ? ' – oder oben bei <b>🤖 Modell</b> einen Favoriten (★) wählen.' : '.');
+      ((S.models || []).some(m => m.favorite) ? ' – oder oben bei bei der Modellauswahl einen Favoriten (★) wählen.' : '.');
     const img = ready && e.kind === "image";
     const vid = img && !!(e.image && e.image.video);
     const i2i = img && !!(e.image && (e.image.image_to_image || e.image.needs_image));
@@ -1277,6 +1686,8 @@
       : TOUCH ? "Nachricht eingeben …" : "Nachricht eingeben ... (Enter = senden, Shift+Enter = neue Zeile)";
     if (img) renderImgOpts(e);
     updateThinkHint();
+    renderCtx();
+    renderCompareBar();
   }
 
   // ---- Bilder erzeugen (Bildmodell im Chat gewählt): Grösse, Schritte, Seed, "Ohne" (negativer Prompt)
@@ -1321,10 +1732,8 @@
     return o;
   }
 
-  // Einstellungen des Chats
+  // ---- Einstellungen des Chats: Max. Tokens und Denk-Stufe gelten überall; Anweisung + Temperatur gehören zum Assistenten
   const chatSettings = LS.get("chatSettings", { system: "Du bist ein hilfreicher Assistent. Antworte auf Deutsch.", temperature: 0.7, max_tokens: 2048 });
-  $("#sysPrompt").value = chatSettings.system;
-  $("#temperature").value = chatSettings.temperature; $("#tempVal").textContent = chatSettings.temperature;
   $("#maxTokens").value = chatSettings.max_tokens;
   $("#thinkLevel").value = chatSettings.thinking || "auto";
   $("#thinkLevel").addEventListener("change", () => { chatSettings.thinking = $("#thinkLevel").value; LS.set("chatSettings", chatSettings); updateThinkHint(); });
@@ -1335,16 +1744,165 @@
     else if (r && lvl === "off") h = "Antwortet direkt, ohne Nachdenken (schneller).";
     else if (r && r.levels && r.levels.length) h = `Modell kennt die Stufen: ${r.levels.join(", ")}`;
     else if (r && lvl !== "auto" && lvl !== "off") h = `Begrenzt das Nachdenken auf ca. ${{ low: "500", medium: "2 000", high: "8 000", max: "unbegrenzt viele" }[lvl]} Tokens`;
-    $("#thinkHint").textContent = h;
+    $("#thinkHint").textContent = "";
+    $("#thinkLevel").title = "Wie viel das Modell vor der Antwort nachdenkt" + (h ? " – " + h : "");
+  }
+
+  // ---- Assistenten (Rollen): auf dem Laptop gespeichert, für alle Geräte gleich
+  S.assistants = [];
+  let asstRev = -1;
+  async function loadAssistants() {
+    try {
+      const d = await api("/api/store/assistants");
+      S.assistants = d.items.filter(a => a && a.id);
+      S.asstHidden = d.hidden || [];
+      asstRev = d.rev || 0;
+      // Einmalig: bisherigen eigenen Systemprompt (aus diesem Browser) in den Standard-Assistenten übernehmen
+      if (!LS.get("sysMigrated", false)) {
+        const std = S.assistants.find(a => a.id === "standard");
+        const def = "Du bist ein hilfreicher Assistent. Antworte auf Deutsch.";
+        if (std && chatSettings.system && chatSettings.system.trim() !== def && std.system === def) {
+          std.system = chatSettings.system.trim(); std.temperature = chatSettings.temperature;
+          await saveAssistants();
+        }
+        LS.set("sysMigrated", true);
+      }
+    } catch (e) { /* Server kurz weg */ }
+    renderAssistantPicker(); if (S.tab === "settings") renderAsstList();
+    const c = currentChat(); if (c && !c.messages.length) renderMessages();
+  }
+  async function saveAssistants() {
+    try { const d = await api("/api/store/assistants", { method: "PUT", body: { items: S.assistants, hidden: S.asstHidden || [] } }); asstRev = d.rev; }
+    catch (e) { toast("Assistenten konnten nicht gespeichert werden: " + e.message, "error"); }
+  }
+  const asstOf = (c) => S.assistants.find(a => a.id === ((c && c.assistant) || "standard")) || S.assistants.find(a => a.id === "standard") ||
+    { id: "standard", name: "Standard", icon: "💬", system: chatSettings.system, temperature: chatSettings.temperature };
+  function renderAssistantPicker() {
+    const sel = $("#chatAssistant"), c = currentChat(), a = asstOf(c);
+    const html = S.assistants.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join("") || '<option value="standard">Standard</option>';
+    if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
+    sel.value = a.id;
+    $("#asstIcon").textContent = a.icon || "💬";
+    sel.title = a.description || a.name;
+    $("#sysAsstName").textContent = a.name;
+    if (document.activeElement !== $("#sysPrompt")) $("#sysPrompt").value = a.system || "";
+    if (document.activeElement !== $("#temperature")) { $("#temperature").value = a.temperature ?? 0.7; $("#tempVal").textContent = a.temperature ?? 0.7; }
+  }
+  function setChatAssistant(id) {
+    LS.set("lastAssistant", id);
+    let c = currentChat();
+    if (!c) c = newChat({ assistant: id });
+    c.assistant = id; saveChats(c);
+    renderAssistantPicker();
+    if (!c.messages.length) renderMessages();
+    if (!TOUCH) $("#input").focus();
+  }
+  $("#chatAssistant").addEventListener("change", () => setChatAssistant($("#chatAssistant").value));
+  let asstSaveTimer = null;
+  function editCurrentAssistant() {
+    const a = S.assistants.find(x => x.id === asstOf(currentChat()).id);
+    if (!a) return;
+    a.system = $("#sysPrompt").value;
+    a.temperature = +$("#temperature").value;
+    $("#tempVal").textContent = a.temperature;
+    clearTimeout(asstSaveTimer); asstSaveTimer = setTimeout(saveAssistants, 600);
   }
   function saveChatSettings() {
-    chatSettings.system = $("#sysPrompt").value;
-    chatSettings.temperature = +$("#temperature").value;
     chatSettings.max_tokens = Math.max(16, +$("#maxTokens").value || 2048);
-    $("#tempVal").textContent = chatSettings.temperature;
     LS.set("chatSettings", chatSettings);
   }
-  ["#sysPrompt", "#temperature", "#maxTokens"].forEach(s => $(s).addEventListener("input", saveChatSettings));
+  $("#sysPrompt").addEventListener("input", editCurrentAssistant);
+  $("#temperature").addEventListener("input", editCurrentAssistant);
+  $("#maxTokens").addEventListener("input", saveChatSettings);
+  document.addEventListener("click", (ev) => {  // Links wie „Einstellungen → Assistenten“
+    const a = ev.target.closest("a[data-goto]"); if (!a) return;
+    ev.preventDefault(); location.hash = "#settings";
+    setTimeout(() => { const el = document.getElementById(a.dataset.goto); if (el) el.scrollIntoView({ block: "start" }); }, 120);
+  });
+
+  function renderAsstList() {
+    const box = $("#asstList"); if (!box) return;
+    box.innerHTML = S.assistants.map(a => `<div class="list-item"><span class="avatar emoji">${esc(a.icon || "💬")}</span>
+      <div class="grow"><b>${esc(a.name)}</b><span>${esc(a.description || (a.system || "").slice(0, 90))}</span></div>
+      <button class="btn small icon" data-aedit="${esc(a.id)}" title="Bearbeiten">${ic("pencil", "sm")}</button>
+      ${a.id !== "standard" ? `<button class="btn small icon danger" data-adel="${esc(a.id)}" title="Löschen">${ic("trash-2", "sm")}</button>` : ""}</div>`).join("");
+  }
+  function asstDialog(a) {
+    const isNew = !a;
+    a = a || { id: "a" + Date.now().toString(36), name: "", icon: "🤖", description: "", system: "", temperature: 0.7 };
+    openModal(isNew ? "Neuer Assistent" : `Assistent „${a.name}“ bearbeiten`, `
+      <div class="fgrid" style="grid-template-columns:90px 1fr">
+        <label>Symbol <input id="aIcon" value="${esc(a.icon || "")}" maxlength="4"></label>
+        <label>Name <input id="aName" value="${esc(a.name)}" maxlength="40" placeholder="z. B. Reiseplaner"></label>
+      </div>
+      <label>Kurzbeschreibung <input id="aDesc" value="${esc(a.description || "")}" maxlength="80" placeholder="z. B. Plant Ferien und Ausflüge"></label>
+      <label style="margin-top:10px">Anweisung (Systemprompt)
+        <textarea id="aSys" rows="7" placeholder="z. B.: Du bist ein erfahrener Reiseplaner. Frage nach Budget, Dauer und Vorlieben …">${esc(a.system || "")}</textarea></label>
+      <label style="margin-top:10px">Temperatur: <b id="aTv">${a.temperature ?? 0.7}</b><input type="range" id="aTemp" min="0" max="2" step="0.05" value="${a.temperature ?? 0.7}"></label>
+      <div class="row gap" style="justify-content:flex-end;margin-top:14px"><button class="btn" id="aCancel">Abbrechen</button><button class="btn primary" id="aSave">Speichern</button></div>`, true);
+    $("#aTemp").addEventListener("input", () => { $("#aTv").textContent = $("#aTemp").value; });
+    $("#aCancel").addEventListener("click", closeModal);
+    $("#aSave").addEventListener("click", async () => {
+      const name = $("#aName").value.trim();
+      if (!name) { toast("Bitte einen Namen eingeben.", "error"); return; }
+      Object.assign(a, { name, icon: $("#aIcon").value.trim() || "🤖", description: $("#aDesc").value.trim(), system: $("#aSys").value, temperature: +$("#aTemp").value });
+      if (isNew) S.assistants.push(a);
+      await saveAssistants(); closeModal(); renderAsstList(); renderAssistantPicker();
+      toast(`Assistent „${a.name}“ gespeichert.`, "ok");
+    });
+  }
+  $("#asstAddBtn").addEventListener("click", () => asstDialog(null));
+  $("#asstList").addEventListener("click", async (ev) => {
+    const ed = ev.target.closest("[data-aedit]"), del = ev.target.closest("[data-adel]");
+    if (ed) asstDialog(S.assistants.find(a => a.id === ed.dataset.aedit));
+    if (del) {
+      const a = S.assistants.find(x => x.id === del.dataset.adel);
+      if (!a || !confirmBox(`Assistent „${a.name}“ löschen? Chats mit diesem Assistenten verwenden danach den Standard.`)) return;
+      S.assistants = S.assistants.filter(x => x !== a);
+      if (a.builtin) { S.asstHidden = [...new Set([...(S.asstHidden || []), a.id])]; }
+      await saveAssistants(); renderAsstList(); renderAssistantPicker();
+    }
+  });
+
+  // ---- Gedächtnis
+  S.memory = { items: [], enabled: true, auto: false };
+  async function loadMemory() {
+    try { S.memory = await api("/api/store/memory"); } catch (e) { return; }
+    renderMemory();
+  }
+  function renderMemory() {
+    const box = $("#memList"); if (!box) return;
+    $("#memEnabled").checked = S.memory.enabled !== false;
+    $("#memAuto").checked = !!S.memory.auto;
+    const items = (S.memory.items || []).filter(it => !window.LAI_profileId || !it.profile || it.profile === window.LAI_profileId());
+    box.innerHTML = items.length ? items.slice().reverse().map(it => `<div class="mem-item"><span class="grow">${esc(it.text)}</span>
+      <span class="muted small-text">${it.source === "auto" ? "automatisch" : ""} ${fmtDate(new Date(it.created).toISOString())}</span>
+      <button class="btn small icon ghost" data-mdel="${esc(it.id)}" title="Vergessen">${ic("x", "sm")}</button></div>`).join("")
+      : '<div class="muted small-text" style="padding:8px 0">Noch nichts gespeichert.</div>';
+  }
+  async function saveMemory() {
+    try { S.memory = await api("/api/store/memory", { method: "PUT", body: S.memory }); renderMemory(); }
+    catch (e) { toast(e.message, "error"); }
+  }
+  $("#memEnabled").addEventListener("change", () => { S.memory.enabled = $("#memEnabled").checked; saveMemory(); });
+  $("#memAuto").addEventListener("change", () => { S.memory.auto = $("#memAuto").checked; saveMemory(); });
+  $("#memList").addEventListener("click", (ev) => {
+    const b = ev.target.closest("[data-mdel]"); if (!b) return;
+    S.memory.items = S.memory.items.filter(it => it.id !== b.dataset.mdel); saveMemory();
+  });
+  async function remember(text) {
+    try {
+      const d = await api("/api/memory/add", { body: { text, source: "manual", profile: window.LAI_profileId ? window.LAI_profileId() : "" } });
+      S.memory = d.memory; renderMemory();
+      toast(d.added.length ? `Gemerkt: „${text}“` : "Das weiss ich schon.", "ok");
+    } catch (e) { toast(e.message, "error"); }
+  }
+  function rememberDialog(prefill) {
+    const t = (window.prompt("Was soll sich das Modell dauerhaft merken? (z. B. „Ich heisse Anna und wohne in Bern“)", prefill || "") || "").trim();
+    if (t) remember(t);
+  }
+  $("#memAddBtn").addEventListener("click", () => rememberDialog(""));
+
   $("#chatSettingsBtn").addEventListener("click", () => $("#chatSettings").classList.toggle("hidden"));
 
   // Eingabe
@@ -1446,93 +2004,272 @@
   }
 
   // Jeder Chat kann gleichzeitig eine eigene Antwort schreiben lassen (z. B. Chat 1 mit dem Modell auf der
-  // GPU, Chat 2 mit dem Modell auf der NPU). S.gen[chatId] = laufende Antwort dieses Chats.
+  // GPU, Chat 2 mit dem Modell auf der NPU). S.gen[chatId] = laufende Antwort(en) dieses Chats
+  // ({ jobs: [Job-IDs], aborts: Set, n: Anzahl laufender Antworten } – beim Modellvergleich mehrere).
   function updateComposer() {
     const c = currentChat(), on = !!(c && S.gen[c.id]);
     $("#sendBtn").classList.toggle("hidden", on);
     $("#stopGenBtn").classList.toggle("hidden", !on);
   }
+  function abortGen(g) { g.userStopped = true; g.aborts.forEach(a => { try { a.abort(); } catch { /* */ } }); }
 
   async function stopGeneration(chatId) {
     const id = typeof chatId === "string" ? chatId : (currentChat() || {}).id;
     const g = id && S.gen[id];
     if (!g) return;
-    try { await api("/api/chat/stop", { body: g.job ? { job_id: g.job } : {} }); } catch (e) { /* egal */ }
+    g.userStopped = true;
+    await Promise.all((g.jobs.length ? g.jobs : [null]).map(j => api("/api/chat/stop", { body: j ? { job_id: j } : {} }).catch(() => {})));
     // Falls der Server nicht antwortet: nach 4 s lokal beenden
-    setTimeout(() => { if (S.gen[id] === g && g.abort) { g.userStopped = true; g.abort.abort(); } }, 4000);
+    setTimeout(() => { if (S.gen[id] === g) abortGen(g); }, 4000);
   }
 
+  const newJobId = () => "j" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const PROVISIONAL = (t) => t.slice(0, 48) + (t.length > 48 ? "…" : "");
+
+  // Verlauf für das Modell: Systemanweisung (Assistent) + Nachrichten bis `upto` (ohne diese).
+  // Nach einer Zusammenfassung zählt nur noch die Zusammenfassung + die Nachrichten danach.
+  function buildApi(c, upto, e) {
+    const msgs = c.messages.slice(0, upto);
+    let start = 0, summary = "";
+    for (let k = msgs.length - 1; k >= 0; k--) {
+      const m = msgs[k];
+      if (m.summary && !m.error && !m.job && (m.content || "").trim()) { start = k + 1; summary = splitThink(m.content).rest; break; }
+    }
+    const a = asstOf(c);
+    let sys = (a.system || "").trim();
+    if (summary) sys += (sys ? "\n\n" : "") + "Zusammenfassung des bisherigen Gesprächs:\n" + summary;
+    const out = [];
+    if (sys) out.push({ role: "system", content: sys });
+    let lastAnswer = summary;
+    const push = (role, content) => {
+      const prev = out[out.length - 1];
+      if (prev && prev.role === role && typeof prev.content === "string" && typeof content === "string") prev.content += "\n\n" + content;
+      else out.push({ role, content });
+    };
+    for (const m of msgs.slice(start)) {
+      if (m.error || m.job) continue;
+      if (m.role === "user") {
+        const mi = msgImages(m), fp = filesPrompt(m.files);
+        const q = m.cmd ? cmdPrompt(m, lastAnswer) : m.content;
+        const txt = [fp, q].filter(Boolean).join("\n\n") || (mi.length ? "Beschreibe das Bild." : "");
+        if (mi.length && e && e.vision) push("user", [{ type: "text", text: txt }, ...mi.map(u => ({ type: "image_url", image_url: { url: u } }))]);
+        else push("user", txt + (mi.length ? "\n\n(Bild angehängt – dieses Modell kann es nicht sehen.)" : ""));
+      } else if (m.kind === "compare") {
+        const ans = (m.answers || [])[m.pick || 0];
+        if (ans && !ans.error && !ans.job) { lastAnswer = splitThink(ans.content || "").rest; push("assistant", lastAnswer); }
+      } else if (m.kind === "image") {
+        push("assistant", m.video_url ? `(Video erzeugt: ${m.prompt || ""})` : m.image_url ? `(Bild erzeugt: ${m.prompt || ""})` : "(nichts erzeugt)");
+      } else if (m.role === "assistant") {
+        lastAnswer = splitThink(m.content || "").rest;
+        push("assistant", lastAnswer);
+      }
+    }
+    return out;
+  }
+
+  // Kontext-Anzeige: wie voll ist das „Gedächtnis“ des Modells in diesem Chat?
+  function ctxUsage(c, e) {
+    if (!c || !e || !e.ctx || e.kind === "image") return null;
+    let used = 0;
+    const last = [...c.messages].reverse().find(m => m.role === "assistant" && m.stats && m.stats.prompt_tokens && !m.error);
+    const lastIdx = last ? c.messages.lastIndexOf(last) : -1;
+    const sumIdx = c.messages.map(m => !!(m.summary && !m.error)).lastIndexOf(true);
+    if (last && lastIdx > sumIdx) used = (last.stats.prompt_tokens || 0) + (last.stats.tokens || 0);
+    else used = Math.round(JSON.stringify(buildApi(c, c.messages.length, null)).length / 3.4);
+    return { used, ctx: e.ctx, pct: Math.min(100, Math.round(100 * used / e.ctx)) };
+  }
+  function renderCtx() {
+    const c = currentChat(), e = chatEngine(), u = ctxUsage(c, e), el = $("#ctxMeter"), note = $("#ctxNote");
+    el.classList.toggle("hidden", !u || !c.messages.length);
+    if (u) {
+      const f = $(".fill", el);
+      f.style.width = u.pct + "%"; f.className = "fill" + (u.pct > 90 ? " crit" : u.pct > 70 ? " warn" : "");
+      $(".cv", el).textContent = u.pct + " %";
+      el.title = `Kontext: ca. ${fmtNum(u.used)} von ${fmtNum(u.ctx)} Tokens belegt. Ist er voll, vergisst das Modell den Anfang des Chats.`;
+    }
+    const warn = u && u.pct >= 75 && !(c && S.gen[c.id]);
+    note.classList.toggle("hidden", !warn);
+    if (warn) note.innerHTML = `${ic("triangle-alert", "sm")} Der Chat füllt das Gedächtnis des Modells zu ${u.pct} %. Bald vergisst es den Anfang.
+      <button type="button" class="btn small" id="ctxSumBtn">${ic("archive", "sm")} Jetzt zusammenfassen</button>`;
+  }
+  $("#ctxNote").addEventListener("click", (ev) => { if (ev.target.closest("#ctxSumBtn")) summarizeChat(currentChat()); });
+  function summarizeChat(c) {
+    if (!c || !c.messages.length) return;
+    if (S.gen[c.id]) { toast("Bitte warten, bis die Antwort fertig ist.", "error"); return; }
+    const e = chatEngine();
+    if (!e || e.kind === "image") { toast("Zum Zusammenfassen ein Sprachmodell laden.", "error"); return; }
+    startAnswer(c, e, {
+      summary: true,
+      extra: "Fasse unser bisheriges Gespräch für dich selbst zusammen, damit wir mit weniger Text weitermachen können: alle wichtigen Fakten, Entscheidungen, Zahlen, offenen Fragen und den aktuellen Stand. Schreibe kompakt in Stichpunkten, auf Deutsch. Keine Einleitung.",
+    });
+  }
+
+  // ---- Modelle vergleichen
+  const textEngines = () => readyEngines().filter(x => x.kind !== "image");
+  function compareEngines(c) { return (c.compare || []).map(id => engOf(id)).filter(x => x && x.state === "ready" && x.kind !== "image"); }
+  function renderCompareBar() {
+    const c = currentChat(), bar = $("#compareBar");
+    const on = !!(c && c.compare && c.compare.length);
+    bar.classList.toggle("hidden", !on);
+    $("#compareBtn").classList.toggle("on", on);
+    if (!on) return;
+    const ready = compareEngines(c);
+    bar.innerHTML = `${ic("columns-2", "sm")} <b>Vergleich:</b> ${c.compare.map(id => { const x = engOf(id); return `<span class="tag ${x && x.state === "ready" ? "" : "warn"}">${esc(x ? x.model_name : id.split("/").pop())}${x && x.state === "ready" ? "" : " (nicht geladen)"}</span>`; }).join(" ")}
+      ${ready.length < 2 ? '<span class="muted small-text">– mindestens 2 der Modelle müssen geladen sein</span>' : ""}
+      <button type="button" class="btn small ghost" id="compareEnd">${ic("x", "sm")} Vergleich beenden</button>`;
+  }
+  $("#compareBar").addEventListener("click", (ev) => {
+    if (!ev.target.closest("#compareEnd")) return;
+    const c = currentChat(); if (c) { delete c.compare; saveChats(c); renderCompareBar(); updateChatAvailability(); }
+  });
+  $("#compareBtn").addEventListener("click", () => {
+    const list = textEngines();
+    if (list.length < 2) { toast("Zum Vergleichen mindestens zwei Sprachmodelle gleichzeitig laden (unter „Modelle“, z. B. eines auf der GPU und eines auf der NPU oder CPU).", "error"); return; }
+    const c = currentChat() || newChat();
+    const sel = new Set((c.compare || []).filter(id => list.some(x => x.model_id === id)));
+    openModal("Modelle vergleichen", `<p class="muted small-text">Dieselbe Frage geht gleichzeitig an 2 oder 3 Modelle. Die Antworten erscheinen nebeneinander;
+      mit „übernehmen“ wählst du, welche Antwort im weiteren Chat zählt.</p>
+      <div class="cmp-pick">${list.map(x => `<label class="switch-row"><input type="checkbox" value="${esc(x.model_id)}" ${sel.has(x.model_id) ? "checked" : ""}> ${esc(x.model_name)} <span class="muted small-text">· ${esc(x.device)}</span></label>`).join("")}</div>
+      <div class="row gap" style="justify-content:flex-end;margin-top:12px"><button class="btn" id="cmpOff">Kein Vergleich</button><button class="btn primary" id="cmpOn">Vergleichen</button></div>`, true);
+    $("#cmpOff").addEventListener("click", () => { delete c.compare; saveChats(c); closeModal(); renderCompareBar(); });
+    $("#cmpOn").addEventListener("click", () => {
+      const ids = $$("#modalBody input:checked").map(x => x.value);
+      if (ids.length < 2 || ids.length > 3) { toast("Bitte 2 oder 3 Modelle auswählen.", "error"); return; }
+      c.compare = ids; saveChats(c); closeModal(); renderCompareBar(); updateChatAvailability();
+      if (!TOUCH) $("#input").focus();
+    });
+  });
+
+  // ---- Senden
   async function send() {
-    if (currentChat() && S.gen[currentChat().id]) return;
+    const cur = currentChat();
+    if (cur && S.gen[cur.id]) return;
     const text = input.value.trim();
     if (S.attachments.some(a => a.loading)) { toast("Die Datei wird noch gelesen – bitte kurz warten.", "error"); return; }
     if (!text && !S.attachments.length) return;
+    const p = parseCmd(text);
+    if (p && p.cmd.c === "neu") { input.value = ""; newChat(); return; }
+    if (p && p.cmd.c === "merken") {
+      if (!p.rest) { toast("Was soll ich mir merken? Beispiel: /merken Ich heisse Anna", "error"); return; }
+      input.value = ""; input.style.height = "auto"; hideSlash(); remember(p.rest); return;
+    }
+    const cmpList = cur && cur.compare ? compareEngines(cur) : [];
     const e = chatEngine();
-    if (!e) { toast(engList().some(x => x.state === "loading") ? "Das Modell wird noch geladen – bitte kurz warten." : "Kein Modell geladen. Bitte zuerst unter „Meine Modelle“ ein Modell laden" + ((S.models || []).some(m => m.favorite) ? " oder oben einen Favoriten wählen." : "."), "error"); return; }
-    if (e.kind === "image" && !text) { toast(e.image && e.image.video ? "Bitte beschreiben, was im Video passieren soll." : "Bitte beschreiben, was auf dem Bild sein soll.", "error"); return; }
-    if (e.kind === "image" && e.image && e.image.needs_image && !S.attachment) { toast("Dieses Modell braucht ein Startbild: bitte mit 📎 ein Bild anhängen.", "error"); return; }
-    let c = currentChat() || newChat();
-    c.model_id = e.model_id;
-    if (e.kind === "image") return sendImage(c, e, text);
-    const userMsg = { role: "user", content: text };
+    if (!e && cmpList.length < 2) { toast(engList().some(x => x.state === "loading") ? "Das Modell wird noch geladen – bitte kurz warten." : "Kein Modell geladen. Bitte zuerst unter „Modelle“ ein Modell laden" + ((S.models || []).some(m => m.favorite) ? " oder oben einen Favoriten wählen." : "."), "error"); return; }
+    const useCompare = cmpList.length >= 2 && !(e && e.kind === "image");
+    if (!useCompare && e.kind === "image") {
+      if (!text) { toast(e.image && e.image.video ? "Bitte beschreiben, was im Video passieren soll." : "Bitte beschreiben, was auf dem Bild sein soll.", "error"); return; }
+      if (e.image && e.image.needs_image && !S.attachment) { toast("Dieses Modell braucht ein Startbild: bitte ein Bild anhängen.", "error"); return; }
+    }
+    if (p && !p.rest && !S.attachments.length) {
+      const c0 = currentChat();
+      if (!c0 || !c0.messages.some(m => m.role === "assistant" && !m.error)) { toast(`Bitte Text nach /${p.cmd.c} eingeben (oder zuerst eine Antwort erhalten, auf die er angewendet wird).`, "error"); return; }
+    }
+    const c = currentChat() || newChat();
+    hideSlash();
+    if (!useCompare && e.kind === "image") {
+      const userMsg = { role: "user", content: text };
+      if (S.attachment) userMsg.images = [S.attachment];
+      c.messages.push(userMsg);
+      if (c.title === "Neuer Chat") c.title = (e.image && e.image.video ? "🎬 " : "🎨 ") + text.slice(0, 44) + (text.length > 44 ? "…" : "");
+      input.value = ""; input.style.height = "auto";
+      return startImage(c, e, text);
+    }
+    const userMsg = { role: "user", content: p ? p.rest : text };
+    if (p) { userMsg.cmd = p.cmd.c; if (p.arg) userMsg.cmdArg = p.arg; }
     const imgs = S.attachments.filter(a => a.kind === "image").map(a => a.data);
     const files = S.attachments.filter(a => a.kind === "file").map(a => ({ name: a.name, text: a.text, chars: a.chars, truncated: !!a.truncated }));
     if (imgs.length) userMsg.images = imgs;
     if (files.length) userMsg.files = files;
     c.messages.push(userMsg);
     const t0 = text || (files[0] ? "📄 " + files[0].name : "Bild");
-    if (c.title === "Neuer Chat") c.title = t0.slice(0, 48) + (t0.length > 48 ? "…" : "");
+    if (c.title === "Neuer Chat") { c.title = PROVISIONAL(t0); c.autoTitle = c.title; }
     input.value = ""; input.style.height = "auto";
     clearAttachment();
-    const jobId = "j" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-    const asst = { role: "assistant", content: "", reasoning: "", model: `${e.model_name} · ${e.device}`, job: jobId };
-
-    // Nachrichten für die API
-    const apiMsgs = [];
-    if (chatSettings.system.trim()) apiMsgs.push({ role: "system", content: chatSettings.system.trim() });
-    for (const m of c.messages) {
-      if (m.error) continue;
-      if (m.role === "user") {
-        const mi = msgImages(m), fp = filesPrompt(m.files);
-        const txt = [fp, m.content].filter(Boolean).join("\n\n") || (mi.length ? "Beschreibe das Bild." : "");
-        if (mi.length && e.vision) apiMsgs.push({ role: "user", content: [{ type: "text", text: txt }, ...mi.map(u => ({ type: "image_url", image_url: { url: u } }))] });
-        else apiMsgs.push({ role: "user", content: txt + (mi.length ? "\n\n(Bild angehängt – dieses Modell kann es nicht sehen.)" : "") });
-      }
-      else if (m.role === "assistant" && m.kind === "image") apiMsgs.push({ role: "assistant", content: m.video_url ? `(Video erzeugt: ${m.prompt || ""})` : m.image_url ? `(Bild erzeugt: ${m.prompt || ""})` : "(nichts erzeugt)" });
-      else if (m.role === "assistant") apiMsgs.push({ role: "assistant", content: splitThink(m.content).rest });
-      else apiMsgs.push({ role: m.role, content: m.content });
-    }
-    c.messages.push(asst);
-    LS.set("activeChat", S.activeChat); putChat(c).catch(() => saveChats(c)); renderChatList(); renderMessages();
-    const body = JSON.stringify({ job_id: jobId, chat_id: c.id, model_id: e.model_id, messages: apiMsgs, temperature: chatSettings.temperature, max_tokens: chatSettings.max_tokens, thinking: chatSettings.thinking || "auto" });
-    await followJob(c, asst, (signal) => fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body }));
+    return answerNow(c);
+  }
+  // Antwort auf die letzte Nachricht starten (normal oder als Modellvergleich)
+  function answerNow(c) {
+    const cmp = c.compare ? compareEngines(c) : [];
+    if (cmp.length >= 2) return startCompare(c, cmp);
+    const e = chatEngine();
+    if (!e) { toast("Kein Modell geladen.", "error"); saveChats(c); renderMessages(); return; }
+    return startAnswer(c, e);
   }
 
-  // Bild erzeugen: Beschreibung (+ optional angehängtes Bild für Bild → Bild) an das Bildmodell
-  async function sendImage(c, e, text) {
-    const userMsg = { role: "user", content: text };
-    if (S.attachment) userMsg.images = [S.attachment];
+  function chatBody(c, e, apiMsgs, jobId, extra) {
+    c.model_id = c.model_id || e.model_id;
+    const firstAnswer = !c.messages.some(m => m.role === "assistant" && !m.job && !m.error && !(m.answers || []).some(a => a.job));
+    const body = { job_id: jobId, chat_id: c.id, model_id: e.model_id, messages: apiMsgs, temperature: asstOf(c).temperature ?? 0.7,
+      max_tokens: chatSettings.max_tokens, thinking: chatSettings.thinking || "auto", memory: true,
+      profile: window.LAI_profileId ? window.LAI_profileId() : "" };
+    if (c.autoTitle && c.title === c.autoTitle && firstAnswer) { body.auto_title = true; body.title_old = c.title; }
+    if (window.LAI_chatExtras) Object.assign(body, window.LAI_chatExtras(c, e));
+    return Object.assign(body, extra || {});
+  }
+
+  // Eine Textantwort starten. opts.at = vorhandene Nachricht (neue Version) wiederverwenden,
+  // opts.summary/extra = Zusammenfassung mit zusätzlicher Anweisung.
+  function startAnswer(c, e, opts) {
+    opts = opts || {};
+    const jobId = newJobId();
+    const at = opts.at != null ? opts.at : c.messages.length;
+    const apiMsgs = buildApi(c, at, e);
+    if (opts.extra) apiMsgs.push({ role: "user", content: opts.extra });
+    const asst = opts.at != null ? c.messages[at] : {};
+    Object.assign(asst, { role: "assistant", content: "", reasoning: "", model: `${e.model_name} · ${e.device}`, model_id: e.model_id, job: jobId });
+    if (opts.summary) asst.summary = true;
+    if (opts.at == null) c.messages.push(asst);
+    LS.set("activeChat", S.activeChat); putChat(c).catch(() => saveChats(c)); renderChatList(); renderMessages();
+    const body = JSON.stringify(chatBody(c, e, apiMsgs, jobId, opts.summary ? { auto_title: false } : null));
+    return followJob(c, asst, (signal) => fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body }));
+  }
+
+  function startCompare(c, engines) {
+    const group = { role: "assistant", kind: "compare", pick: 0, answers: [] };
+    const reqs = engines.slice(0, 3).map(e => {
+      const jobId = newJobId();
+      const a = { role: "assistant", content: "", reasoning: "", model: `${e.model_name} · ${e.device}`, model_id: e.model_id, job: jobId };
+      group.answers.push(a);
+      return { e, a, jobId, msgs: buildApi(c, c.messages.length, e) };
+    });
+    c.messages.push(group);
+    LS.set("activeChat", S.activeChat); putChat(c).catch(() => saveChats(c)); renderChatList(); renderMessages();
+    const g = S.gen[c.id] = newGen(false);
+    return Promise.all(reqs.map((r, k) => {
+      const body = JSON.stringify(chatBody(c, r.e, r.msgs, r.jobId, k ? { auto_title: false } : null));
+      return followJob(c, r.a, (signal) => fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body }), { g });
+    }));
+  }
+
+  // Bild erzeugen: Beschreibung (+ optional angehängtes Bild für Bild → Bild) an das Bildmodell.
+  // at = vorhandene Nachricht (neue Version) wiederverwenden.
+  function startImage(c, e, text, at) {
     const opts = imageOpts(), attach = S.attachment, vid = !!(e.image && e.image.video);
-    c.messages.push(userMsg);
-    if (c.title === "Neuer Chat") c.title = (vid ? "🎬 " : "🎨 ") + text.slice(0, 44) + (text.length > 44 ? "…" : "");
-    input.value = ""; input.style.height = "auto";
     clearAttachment();
-    const jobId = "j" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-    const asst = { role: "assistant", kind: "image", video: vid, content: "", reasoning: "", prompt: text, model: `${e.model_name} · ${e.device}`, job: jobId };
-    c.messages.push(asst);
+    const jobId = newJobId();
+    const asst = at != null ? c.messages[at] : {};
+    Object.assign(asst, { role: "assistant", kind: "image", video: vid, content: "", reasoning: "", prompt: text, model: `${e.model_name} · ${e.device}`, job: jobId });
+    if (at == null) c.messages.push(asst);
     LS.set("activeChat", S.activeChat); putChat(c).catch(() => saveChats(c)); renderChatList(); renderMessages();
     const body = JSON.stringify({ job_id: jobId, chat_id: c.id, model_id: e.model_id, prompt: text, image: attach || undefined, image_opts: opts });
-    await followJob(c, asst, (signal) => fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body }));
+    return followJob(c, asst, (signal) => fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, signal, body }));
   }
 
+  const newGen = (follower) => ({ jobs: [], aborts: new Set(), userStopped: false, follower: !!follower, n: 0 });
   // Liest eine Antwort aus dem Server. Die Antwort wird im Server erzeugt – unabhängig vom Browser.
   // Bricht die Verbindung ab (WLAN, Server kurz weg) oder wird die Seite neu geladen, hängt sich
   // die Seite wieder an und holt die verpassten Teile nach (?from=Anzahl bereits erhaltener Teile).
-  async function followJob(c, asst, firstRequest, follower) {
+  async function followJob(c, asst, firstRequest, opts) {
+    opts = opts || {};
+    const follower = !!opts.follower;
     const box = $("#messages");
     let lastRender = 0, received = 0, finished = false, warned = false, tries = 0;
-    const g = S.gen[c.id] = { job: asst.job || null, abort: null, userStopped: false, follower: !!follower };
-    updateComposer(); renderChatList();
+    const g = opts.g || S.gen[c.id] || (S.gen[c.id] = newGen(follower));
+    if (!S.gen[c.id]) S.gen[c.id] = g;
+    g.n++;
+    if (asst.job) g.jobs.push(asst.job);
+    updateComposer(); renderChatList(); renderCtx();
 
     const apply = (ev) => {
       if (ev.type === "delta") asst.content += ev.text;
@@ -1546,6 +2283,10 @@
         asst.video_url = ev.url; asst.video = true; delete asst.progress;
         asst.image_meta = { width: ev.width, height: ev.height, steps: ev.steps, seed: ev.seed, seconds: ev.seconds, i2i: ev.image_to_image, frames: ev.frames, fps: ev.fps };
       }
+      else if (ev.type === "tool") (asst.tools = asst.tools || []).push({ name: ev.name, args: ev.args, result: ev.result, error: ev.error });
+      else if (ev.type === "sources") asst.sources = ev.sources || [];
+      else if (ev.type === "file") (asst.files_out = asst.files_out || []).push({ name: ev.name, url: ev.url, size: ev.size });
+      else if (ev.type === "title") { if (c.title === c.autoTitle) { c.title = ev.title; c.autoTitle = ev.title; renderChatList(); if (currentChat() === c) $("#chatTitle").textContent = c.title; } }
       else if (ev.type === "done") { asst.stats = ev.stats; asst.stopped = ev.stopped; delete asst.progress; finished = true; }
       else if (ev.type === "error") { asst.error = true; asst.content += (asst.content ? "\n\n" : "") + "**Fehler:** " + ev.message; finished = true; }
     };
@@ -1554,21 +2295,27 @@
       if (!final && now - lastRender < 60) return;
       lastRender = now;
       if (currentChat() !== c) return;
-      const idx = c.messages.indexOf(asst);
-      const node = idx >= 0 ? box.children[idx] : null;
+      const top = c.messages.find(m => m === asst || (m.answers && m.answers.includes(asst)));
+      const idx = c.messages.indexOf(top);
+      const node = idx >= 0 ? box.querySelector(`:scope > [data-i="${idx}"]`) : null;
       if (!node) return;
       const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
       const tmp = document.createElement("div");
-      tmp.innerHTML = msgHtml(asst, !final);
-      node.replaceWith(tmp.firstElementChild);
+      tmp.innerHTML = msgHtml(top, false, idx);
+      const fresh = tmp.firstElementChild;
+      if (node.classList.contains("dim")) fresh.classList.add("dim");
+      node.replaceWith(fresh);
+      window.enhanceRich(fresh, { diagrams: final });
       if (atBottom) box.scrollTop = box.scrollHeight;
     };
 
     let request = firstRequest;
+    const ctl = { abort: null };
     while (!finished && !S.stopped) {
-      g.abort = new AbortController();
+      ctl.abort = new AbortController();
+      g.aborts.add(ctl.abort);
       try {
-        const r = await request(g.abort.signal);
+        const r = await request(ctl.abort.signal);
         if (r.status === 404) {  // Server kennt die Antwort nicht mehr (neu gestartet)
           asst.stopped = true; asst.interrupted = true; finished = true; break;
         }
@@ -1598,7 +2345,7 @@
         }
       } catch (err) {
         if (err.name === "AbortError" && (g.userStopped || S.stopped)) { asst.stopped = true; finished = true; break; }
-      }
+      } finally { g.aborts.delete(ctl.abort); }
       if (finished || S.stopped) break;
       // Verbindung unterbrochen -> warten und neu anhängen (die Antwort läuft im Server weiter)
       tries++;
@@ -1607,33 +2354,73 @@
       request = (signal) => fetch(`/api/chat/jobs/${encodeURIComponent(asst.job)}/stream?from=${received}`, { signal });
     }
     delete asst.job;
+    delete asst.progress;
+    g.n--;
+    redraw(true);
+    if (g.n > 0) return;  // Modellvergleich: andere Antworten laufen noch
     if (S.gen[c.id] === g) delete S.gen[c.id];
     // Mitlesendes Gerät: nicht selbst speichern – der Server hat die fertige Antwort schon im Chat
-    if (follower && !asst.interrupted) S.synced[c.id] = chatKey(c); else saveChats(c);
-    redraw(true);
-    updateComposer(); renderChatList();
-    if (currentChat() !== c && !asst.error && !follower) toast(`Antwort fertig im Chat „${c.title}“.`, "ok");
+    if (g.follower && !asst.interrupted) S.synced[c.id] = chatKey(c); else saveChats(c);
+    if (currentChat() === c) renderMessages();
+    updateComposer(); renderChatList(); renderCtx();
+    if (currentChat() !== c && !asst.error && !g.follower) toast(`Antwort fertig im Chat „${c.title}“.`, "ok");
+    if (!asst.error && !g.follower && window.LAI_notifyDone) window.LAI_notifyDone(c, asst);
   }
 
   // Laufende Antworten (nach Neuladen der Seite oder von einem anderen Gerät gestartet) live mitlesen
   function followRunningJobs() {
     for (const c of S.chats) {
-      const asst = c.messages[c.messages.length - 1];
-      if (!asst || asst.role !== "assistant" || !asst.job || S.gen[c.id]) continue;
-      // alles ab Beginn neu abholen (der Server hat die komplette Antwort) - alle Chats gleichzeitig
-      const backup = { content: asst.content, reasoning: asst.reasoning };
-      asst.content = ""; asst.reasoning = "";
-      let gotAny = false;
-      followJob(c, asst, async (signal) => {
-        const r = await fetch(`/api/chat/jobs/${encodeURIComponent(asst.job)}/stream?from=0`, { signal });
-        gotAny = r.ok;
-        return r;
-      }, true).then(() => {
-        if (!gotAny && !asst.content) { asst.content = backup.content; asst.reasoning = backup.reasoning; saveChats(c); renderMessages(); }
-      });
+      if (S.gen[c.id]) continue;
+      const last = c.messages[c.messages.length - 1];
+      if (!last || last.role !== "assistant") continue;
+      const running = last.kind === "compare" ? (last.answers || []).filter(a => a.job) : last.job ? [last] : [];
+      if (!running.length) continue;
+      const g = S.gen[c.id] = newGen(true);
+      for (const asst of running) {
+        // alles ab Beginn neu abholen (der Server hat die komplette Antwort) - alle Chats gleichzeitig
+        const backup = { content: asst.content, reasoning: asst.reasoning };
+        asst.content = ""; asst.reasoning = ""; delete asst.tools; delete asst.sources; delete asst.files_out;
+        let gotAny = false;
+        followJob(c, asst, async (signal) => {
+          const r = await fetch(`/api/chat/jobs/${encodeURIComponent(asst.job)}/stream?from=0`, { signal });
+          gotAny = r.ok;
+          return r;
+        }, { follower: true, g }).then(() => {
+          if (!gotAny && !asst.content) { asst.content = backup.content; asst.reasoning = backup.reasoning; saveChats(c); renderMessages(); }
+        });
+      }
     }
   }
 
+  // ---- Schnellbefehle: Menü beim Tippen von „/“
+  let slashSel = 0;
+  function hideSlash() { $("#slashMenu").classList.add("hidden"); }
+  function slashItems() {
+    const v = input.value;
+    const m = v.match(/^\/([\wäöüÄÖÜ]*)$/);
+    if (!m) return [];
+    const q = m[1].toLowerCase();
+    return CMDS.filter(x => x.c.startsWith(q));
+  }
+  function renderSlash() {
+    const items = slashItems(), box = $("#slashMenu");
+    if (!items.length) { hideSlash(); return; }
+    slashSel = Math.min(slashSel, items.length - 1);
+    box.innerHTML = items.map((x, k) => `<button type="button" class="${k === slashSel ? "sel" : ""}" data-c="${esc(x.c)}"><code>/${esc(x.c)}</code><span>${esc(x.d)}</span></button>`).join("");
+    box.classList.remove("hidden");
+  }
+  function pickSlash(cmd) { input.value = "/" + cmd + " "; hideSlash(); input.focus(); input.dispatchEvent(new Event("input")); }
+  $("#slashMenu").addEventListener("mousedown", (ev) => { const b = ev.target.closest("button[data-c]"); if (b) { ev.preventDefault(); pickSlash(b.dataset.c); } });
+  input.addEventListener("input", () => { slashSel = 0; renderSlash(); });
+  input.addEventListener("keydown", (ev) => {
+    if ($("#slashMenu").classList.contains("hidden")) return;
+    const items = slashItems();
+    if (ev.key === "ArrowDown") { ev.preventDefault(); slashSel = (slashSel + 1) % items.length; renderSlash(); }
+    else if (ev.key === "ArrowUp") { ev.preventDefault(); slashSel = (slashSel - 1 + items.length) % items.length; renderSlash(); }
+    else if (ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey)) { ev.preventDefault(); ev.stopImmediatePropagation(); pickSlash(items[slashSel].c); }
+    else if (ev.key === "Escape") hideSlash();
+  }, true);
+  input.addEventListener("blur", () => setTimeout(hideSlash, 150));
 
   // ------------------------------------------------------------------ Spracheingabe (Whisper, lokal)
   const VSTATE = { off: "aus", loading: "lädt …", ready: "bereit", error: "Fehler" };
@@ -2159,6 +2946,7 @@
 
   // ------------------------------------------------------------------ Start
   applyLook();
+  loadAssistants();
   showTab();
   if ((location.hash || "#chat") !== "#models") loadModels();  // Favoriten für die Modellwahl im Chat
   pollStatus();

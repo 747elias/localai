@@ -15,13 +15,14 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import APP_VERSION, chats, config, devices, engines, hf, lan, models, monitor, proc, runner, selftest, selfupdate, stats, voice
+from . import APP_VERSION, chats, config, devices, engines, export, hf, lan, models, monitor, proc, runner, selftest, selfupdate, stats, store, voice
 from .paths import (DATA_DIR, IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, OV_DIR, ROOT, STATIC_DIR, ensure_dirs,
                     find_uv)
 
@@ -104,7 +105,9 @@ app = FastAPI(title="LocalAI", lifespan=lifespan, docs_url="/api/docs", redoc_ur
 @app.middleware("http")
 async def no_cache(request: Request, call_next):  # noqa: ANN001, ANN201
     resp = await call_next(request)
-    if not request.url.path.startswith("/api/"):
+    if request.url.path.startswith("/vendor/"):  # Bibliotheken mit Versionsnummer im Pfad
+        resp.headers["Cache-Control"] = "public, max-age=2592000, immutable"
+    elif not request.url.path.startswith("/api/"):
         resp.headers["Cache-Control"] = "no-store"
     return resp
 
@@ -434,6 +437,8 @@ class ChatJob:
         self.changed = asyncio.Event()
         self.task: asyncio.Task | None = None
         self.user_cancel = False  # vom Nutzer gestoppt, bevor die Engine angefangen hat
+        self.after: dict[str, Any] = {}  # nach der Antwort: automatischer Titel, Gedächtnis
+        self.text = ""  # fertiger Antworttext (für Titel/Gedächtnis)
 
     def push(self, obj: dict[str, Any]) -> None:
         self.events.append(_sse(obj))
@@ -519,6 +524,8 @@ async def _produce(job: ChatJob, base: str, body: dict[str, Any], fmt: str) -> N
                                 if first is None:
                                     first = time.perf_counter()
                                 n_chunks += 1
+                                if typ == "delta":
+                                    job.text += txt
                                 job.push({"type": typ, "text": txt})
         if stopped and fmt == "openvino":
             try:
@@ -545,6 +552,8 @@ async def _produce(job: ChatJob, base: str, body: dict[str, Any], fmt: str) -> N
         job.push({"type": "done", "stopped": stopped,
                   "stats": {"tokens": tokens, "ttft": ttft, "tps": tps, "total": end - t0,
                             "prompt_tokens": usage.get("prompt_tokens") or timings.get("prompt_n")}})
+        if not stopped and job.after:
+            await _after_answer(job, base)
     except httpx.HTTPError as exc:
         log.warning("Chat-Verbindung zur Engine verloren: %s", exc)
         job.push({"type": "error", "message": "Verbindung zur Engine verloren. Ist das Modell noch geladen?"})
@@ -610,6 +619,8 @@ async def chat(payload: dict[str, Any] = Body(...)) -> Any:
     if eng.state.get("kind") == "image":
         return _start_image_job(eng, base, payload)
     messages = payload.get("messages") or []
+    if payload.get("memory"):
+        messages = _with_memory(messages, str(payload.get("profile") or ""))
     body: dict[str, Any] = {"messages": messages, "stream": True,
                             "stream_options": {"include_usage": True}}
     if payload.get("temperature") is not None:
@@ -628,8 +639,107 @@ async def chat(payload: dict[str, Any] = Body(...)) -> Any:
                   {"id": ms.get("model_id"), "device": ms.get("device"), "ssd": bool(ms.get("ssd")),
                    "name": ms.get("model_name"), "base": base, "format": ms.get("format")})
     CHAT_JOBS[jid] = job
+    if payload.get("auto_title") and job.chat_id:
+        job.after["title"] = str(payload.get("title_old") or "")
+    if payload.get("memory") and store.get("memory").get("auto"):
+        job.after["memory"] = str(payload.get("profile") or "")
+    job.after["question"] = _last_user_text(messages)
+    if len(job.after) == 1:
+        job.after = {}
     job.task = asyncio.create_task(_produce(job, base, body, ms["format"]))
     return _stream(job, 0)
+
+
+def _last_user_text(messages: list[Any]) -> str:
+    for m in reversed(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, list):
+                c = " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+            return str(c or "")
+    return ""
+
+
+def _with_memory(messages: list[Any], profile: str) -> list[Any]:
+    """Gedächtnis (gespeicherte Fakten über den Nutzer) in die Systemanweisung einfügen."""
+    facts = store.memory_facts(profile)
+    if not facts:
+        return messages
+    note = ("Was du aus früheren Gesprächen über den Nutzer weisst (nutze es nur, wenn es passt):\n"
+            + "\n".join("- " + f for f in facts))
+    msgs = [dict(m) if isinstance(m, dict) else m for m in messages]
+    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
+        msgs[0]["content"] = msgs[0]["content"].rstrip() + "\n\n" + note
+    else:
+        msgs.insert(0, {"role": "system", "content": note})
+    return msgs
+
+
+async def complete_text(base: str, messages: list[dict[str, Any]], st: dict[str, Any], max_tokens: int = 64,
+                        temperature: float = 0.2, timeout: float = 60) -> str:
+    """Kurze Antwort ohne Streaming (für Titel, Gedächtnis, Prompt-Verbesserer ...). Denken ist aus."""
+    body: dict[str, Any] = {"messages": messages, "stream": False, "max_tokens": max_tokens, "temperature": temperature}
+    body.update(thinking_params("off", st))
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=5), trust_env=False) as client:
+        r = await client.post(base + "/v1/chat/completions", json=body)
+        r.raise_for_status()
+        data = r.json()
+    msg = ((data.get("choices") or [{}])[0].get("message") or {})
+    txt = str(msg.get("content") or "")
+    txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S)
+    if "</think>" in txt:
+        txt = txt.split("</think>", 1)[1]
+    return txt.strip()
+
+
+def _clean_title(t: str) -> str:
+    t = t.strip().splitlines()[0] if t.strip() else ""
+    t = re.sub(r"^(titel|title)\s*:\s*", "", t, flags=re.I)
+    t = t.strip(" \"'„“«»*#`.")
+    return t[:60]
+
+
+async def _after_answer(job: ChatJob, base: str) -> None:
+    """Nach einer Antwort: automatischer Chat-Titel und (optional) Gedächtnis aktualisieren."""
+    eng = manager.get(job.model.get("id"))
+    st = eng.state if eng else {"format": job.model.get("format")}
+    q = job.after.get("question", "")[:1500]
+    a = job.text[:1500]
+    if "title" in job.after:
+        try:
+            t = _clean_title(await complete_text(base, [
+                {"role": "system", "content": "Du gibst kurzen Gesprächen einen Titel. Antworte NUR mit dem Titel: "
+                                              "2 bis 6 Wörter, in der Sprache des Gesprächs, ohne Anführungszeichen, ohne Punkt."},
+                {"role": "user", "content": f"Frage: {q}\n\nAntwort: {a}\n\nTitel:"}], st, max_tokens=24, timeout=30))
+            if t and len(t) >= 3:
+                job.push({"type": "title", "title": t})
+                chats.set_title(job.chat_id, job.after["title"], t)
+        except Exception as exc:  # noqa: BLE001
+            log.info("Automatischer Titel nicht möglich: %s", exc)
+    if "memory" in job.after and q.strip():
+        asyncio.create_task(_extract_memory(base, st, q, job.after["memory"]))
+
+
+async def _extract_memory(base: str, st: dict[str, Any], question: str, profile: str) -> None:
+    try:
+        known = store.memory_facts(profile)
+        out = await complete_text(base, [
+            {"role": "system", "content":
+                "Du pflegst ein Gedächtnis über den Nutzer. Lies seine Nachricht und schreibe dauerhaft nützliche, "
+                "persönliche Fakten über IHN heraus (Name, Wohnort, Beruf, Vorlieben, Familie, Projekte, Geräte). "
+                "Keine Fakten über die Welt, keine Fragen, nichts Vorübergehendes. Jeder Fakt eine Zeile, beginnend "
+                "mit '- ', kurz und in der dritten Person (z. B. '- Heisst Anna'). Gibt es nichts Neues, antworte "
+                "nur mit: KEINE"},
+            {"role": "user", "content": ("Schon bekannt:\n" + "\n".join("- " + k for k in known[-30:]) + "\n\n" if known else "")
+                + "Nachricht des Nutzers:\n" + question}], st, max_tokens=120, timeout=60)
+        facts = [ln.strip()[2:].strip() for ln in out.splitlines() if ln.strip().startswith("- ")]
+        facts = [f for f in facts if f and "KEINE" not in f.upper()][:5]
+        if facts:
+            added = store.memory_add(facts, source="auto", profile=profile)
+            if added:
+                log.info("Gedächtnis: %d neue(r) Fakt(en)", len(added))
+    except Exception as exc:  # noqa: BLE001
+        log.info("Gedächtnis nicht aktualisiert: %s", exc)
 
 
 # --------------------------------------------------------------------------- Bilder erzeugen (Text → Bild, Bild → Bild)
@@ -811,6 +921,42 @@ async def files_extract(request: Request, name: str = Query("datei.txt")) -> dic
 
 
 # ---- Chats (auf dem Server gespeichert, für alle Geräte gleich) ----
+@app.get("/api/store/{name}")
+def store_get(name: str) -> dict[str, Any]:
+    try:
+        return store.get(name)
+    except KeyError as exc:
+        raise HTTPException(404, "Unbekannt.") from exc
+
+
+@app.put("/api/store/{name}")
+def store_put(name: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    try:
+        return store.put(name, payload)
+    except KeyError as exc:
+        raise HTTPException(404, "Unbekannt.") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/memory/add")
+def memory_add(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    texts = payload.get("texts") or ([payload["text"]] if payload.get("text") else [])
+    added = store.memory_add([str(t) for t in texts], source=str(payload.get("source") or "manual"),
+                             profile=str(payload.get("profile") or ""))
+    return {"added": added, "memory": store.get("memory")}
+
+
+@app.post("/api/export/docx")
+def export_docx(payload: dict[str, Any] = Body(...)) -> Response:
+    title = str(payload.get("title") or "LocalAI")[:200]
+    sections = [s for s in (payload.get("sections") or []) if isinstance(s, dict)]
+    data = export.docx(title, sections)
+    fname = export.safe_filename(title, "docx")
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"})
+
+
 @app.get("/api/chats")
 async def chats_list(since: int = 0, epoch: str = "") -> dict[str, Any]:
     return await asyncio.to_thread(chats.changes, since, epoch)

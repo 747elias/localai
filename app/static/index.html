@@ -209,29 +209,37 @@
           <aside class="chat-side">
             <div class="chat-side-head">
               <button class="btn primary" id="newChatBtn"><svg class="ic sm"><use href="#i-square-pen"/></svg>Neuer Chat</button>
+              <button class="btn icon" id="newFolderBtn" type="button" title="Neuer Ordner"><svg class="ic"><use href="#i-folder-plus"/></svg></button>
             </div>
+            <div class="chat-search"><svg class="ic sm"><use href="#i-search"/></svg>
+              <input type="search" id="chatSearch" placeholder="In allen Chats suchen …" autocomplete="off"></div>
             <div id="chatList" class="chat-list"></div>
           </aside>
           <div class="chat-main">
             <div class="chat-toolbar">
               <button class="btn small icon mobile-only" id="chatListBtn" type="button" title="Chat-Liste ein-/ausblenden"><svg class="ic"><use href="#i-panel-left"/></svg></button>
               <div class="chat-title" id="chatTitle">Chat</div>
+              <label class="think-sel asst-sel" title="Assistent (Rolle) für diesen Chat"><span id="asstIcon">💬</span>
+                <select id="chatAssistant"></select></label>
               <label class="think-sel model-sel" title="Mit welchem geladenen Modell du in diesem Chat sprichst"><svg class="ic sm"><use href="#i-cpu"/></svg>
                 <select id="chatModel"><option value="">Kein Modell geladen</option></select></label>
               <label class="think-sel" id="thinkSel" title="Wie viel das Modell vor der Antwort nachdenkt (nur bei Modellen, die denken können)"><svg class="ic sm"><use href="#i-brain"/></svg>
                 <select id="thinkLevel">
-                  <option value="auto">Denken: automatisch</option>
-                  <option value="off">Denken: aus</option>
-                  <option value="low">Denken: wenig</option>
-                  <option value="medium">Denken: mittel</option>
-                  <option value="high">Denken: viel</option>
-                  <option value="max">Denken: maximal</option>
+                  <option value="auto">Automatisch</option>
+                  <option value="off">Aus</option>
+                  <option value="low">Wenig</option>
+                  <option value="medium">Mittel</option>
+                  <option value="high">Viel</option>
+                  <option value="max">Maximal</option>
                 </select></label>
               <span class="muted small-text" id="thinkHint"></span>
+              <span class="ctx-meter hidden" id="ctxMeter" title="Wie voll das Gedächtnis (der Kontext) des Modells in diesem Chat ist"><span class="bar"><span class="fill"></span></span><span class="cv"></span></span>
+              <button class="btn small icon" id="compareBtn" type="button" title="Modelle vergleichen: dieselbe Frage an 2–3 geladene Modelle"><svg class="ic"><use href="#i-columns-2"/></svg></button>
+              <button class="btn small icon" id="chatMenuBtn" type="button" title="Chat exportieren und mehr"><svg class="ic"><use href="#i-ellipsis-vertical"/></svg></button>
               <button class="btn small icon" id="chatSettingsBtn" title="Chat-Einstellungen (Systemprompt, Temperatur …)"><svg class="ic"><use href="#i-sliders-horizontal"/></svg></button>
             </div>
             <div id="chatSettings" class="chat-settings hidden">
-              <label>Systemprompt
+              <label>Anweisung des Assistenten „<span id="sysAsstName">Standard</span>“ (Systemprompt)
                 <textarea id="sysPrompt" rows="3" placeholder="z. B.: Du bist ein hilfreicher Assistent. Antworte auf Deutsch."></textarea>
               </label>
               <div class="row gap wrap">
@@ -242,11 +250,16 @@
                   <input type="number" id="maxTokens" min="16" max="65536" step="16" value="2048">
                 </label>
               </div>
-              <p class="muted small-text">Temperatur 0 = immer gleiche, sachliche Antworten; höher = kreativer.</p>
+              <p class="muted small-text">Anweisung und Temperatur gehören zum Assistenten und gelten für alle seine Chats
+                (Assistenten verwalten: <a href="#settings" data-goto="asstPanel">Einstellungen → Assistenten</a>).
+                Temperatur 0 = immer gleiche, sachliche Antworten; höher = kreativer.</p>
             </div>
+            <div id="compareBar" class="compare-bar hidden"></div>
             <div id="messages" class="messages"></div>
             <div id="noModelHint" class="note hidden" style="margin:0 12px">Kein Modell geladen. Bitte zuerst unter <a href="#models">Meine Modelle</a> ein Modell laden.</div>
+            <div id="ctxNote" class="note warn hidden" style="margin:0 12px"></div>
             <form id="composer" class="composer">
+              <div id="slashMenu" class="slash-menu hidden"></div>
               <div id="attachPreview" class="attach-preview hidden"></div>
               <div id="imgOpts" class="img-opts hidden">
                 <span class="img-opts-title" id="imgOptsTitle">Bild erzeugen</span>
@@ -286,6 +299,8 @@
             <a href="#settings" data-sec="setLook"><svg class="ic"><use href="#i-palette"/></svg>Darstellung</a>
             <a href="#settings" data-sec="setSystem"><svg class="ic"><use href="#i-cpu"/></svg>System &amp; Version</a>
             <a href="#settings" data-sec="lanPanel"><svg class="ic"><use href="#i-wifi"/></svg>Handy &amp; Netzwerk</a>
+            <a href="#settings" data-sec="asstPanel"><svg class="ic"><use href="#i-bot"/></svg>Assistenten</a>
+            <a href="#settings" data-sec="memPanel"><svg class="ic"><use href="#i-brain"/></svg>Gedächtnis</a>
             <a href="#settings" data-sec="voicePanel"><svg class="ic"><use href="#i-mic"/></svg>Spracheingabe</a>
             <a href="#settings" data-sec="setStorage"><svg class="ic"><use href="#i-hard-drive"/></svg>Speicher &amp; Konto</a>
             <a href="#settings" data-sec="setDiag"><svg class="ic"><use href="#i-gauge"/></svg>Diagnose &amp; Log</a>
@@ -341,6 +356,28 @@
                   bevor etwas installiert wird. Das Update holt die neueste Version von GitHub, ersetzt nur die Programmdateien
                   und startet LocalAI neu. Modelle, Engines, Chats und Einstellungen bleiben erhalten.</p>
               </div>
+            </div>
+
+            <div class="panel" id="asstPanel">
+              <div class="section-head small">
+                <h3><svg class="ic"><use href="#i-bot"/></svg>Assistenten (Rollen)</h3>
+                <button class="btn small" id="asstAddBtn" type="button"><svg class="ic sm"><use href="#i-plus"/></svg>Neuer Assistent</button>
+              </div>
+              <p class="muted small-text">Ein Assistent ist eine feste Anweisung an das Modell (z. B. „Du bist Übersetzer …“).
+                Im Chat oben wählst du, mit welchem Assistenten du sprichst.</p>
+              <div id="asstList"></div>
+            </div>
+
+            <div class="panel" id="memPanel">
+              <div class="section-head small">
+                <h3><svg class="ic"><use href="#i-brain"/></svg>Gedächtnis</h3>
+                <button class="btn small" id="memAddBtn" type="button"><svg class="ic sm"><use href="#i-plus"/></svg>Fakt hinzufügen</button>
+              </div>
+              <p class="muted small-text">Was hier steht, weiss das Modell in jedem Chat über dich (z. B. „Heisst Anna, wohnt in Zürich, mag kurze Antworten“).
+                Im Chat speicherst du etwas mit <code>/merken …</code>. Alles bleibt lokal auf diesem Laptop.</p>
+              <label class="switch-row"><span class="toggle"><input type="checkbox" id="memEnabled"><span></span></span> Gedächtnis in Chats verwenden</label>
+              <label class="switch-row"><span class="toggle"><input type="checkbox" id="memAuto"><span></span></span> Automatisch merken: nach jeder Antwort prüft das Modell, ob es etwas Neues über dich gibt (etwas langsamer)</label>
+              <div id="memList" class="mem-list"></div>
             </div>
 
             <div class="panel" id="lanPanel">
