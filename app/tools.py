@@ -675,11 +675,24 @@ def _strip_tags(s: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", s)).strip()
 
 
+def _unwrap_url(url: str) -> str:
+    """DuckDuckGo-Weiterleitung (//duckduckgo.com/l/?uddg=...) und //-Adressen in eine echte URL umwandeln."""
+    from urllib.parse import unquote
+
+    url = html.unescape(url.strip())
+    q = re.search(r"[?&]uddg=([^&]+)", url)
+    if q:
+        return unquote(q.group(1))
+    if url.startswith("//"):
+        return "https:" + url
+    return url
+
+
 def _ddg_lite(page: str) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
-    for m in re.finditer(r"<a[^>]+href=\"([^\"]+)\"[^>]*class=['\"]result-link['\"][^>]*>(.*?)</a>(.*?)(?=class=['\"]result-link|$)",
+    for m in re.finditer(r"<a\b(?=[^>]*class=['\"]result-link['\"])[^>]*?href=['\"]([^'\"]+)['\"][^>]*>(.*?)</a>(.*?)(?=<a\b[^>]*class=['\"]result-link|$)",
                          page, re.S):
-        url, title, rest = html.unescape(m.group(1)), _strip_tags(m.group(2)), m.group(3)
+        url, title, rest = _unwrap_url(m.group(1)), _strip_tags(m.group(2)), m.group(3)
         sn = re.search(r"class=['\"]result-snippet['\"][^>]*>(.*?)</td>", rest, re.S)
         out.append({"url": url, "title": title, "snippet": _strip_tags(sn.group(1)) if sn else ""})
     return out
@@ -687,15 +700,46 @@ def _ddg_lite(page: str) -> list[dict[str, str]]:
 
 def _ddg_html(page: str) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
-    for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>(.*?)(?=class="result__a"|$)', page, re.S):
-        url = html.unescape(m.group(1))
-        q = re.search(r"uddg=([^&]+)", url)
-        if q:
-            from urllib.parse import unquote
-
-            url = unquote(q.group(1))
+    for m in re.finditer(r'<a\b(?=[^>]*class="result__a")[^>]*?href="([^"]+)"[^>]*>(.*?)</a>(.*?)(?=<a\b[^>]*class="result__a"|$)', page, re.S):
+        url = _unwrap_url(m.group(1))
         sn = re.search(r'class="result__snippet"[^>]*>(.*?)</a>', m.group(3), re.S)
         out.append({"url": url, "title": _strip_tags(m.group(2)), "snippet": _strip_tags(sn.group(1)) if sn else ""})
+    return out
+
+
+def _bing(page: str) -> list[dict[str, str]]:
+    import base64
+    from urllib.parse import unquote
+
+    out: list[dict[str, str]] = []
+    for blk in re.findall(r'<li[^>]+class="b_algo[^"]*"[^>]*>(.*?)</li>', page, re.S):
+        m = re.search(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', blk, re.S)
+        if not m:
+            continue
+        url = html.unescape(m.group(1))
+        if "bing.com/ck/a" in url:  # Weiterleitung: Ziel steckt base64-kodiert in u=a1...
+            u = parse_qs(urlparse(url).query).get("u", [""])[0]
+            if u.startswith("a1"):
+                try:
+                    url = base64.urlsafe_b64decode(u[2:] + "=" * (-len(u[2:]) % 4)).decode("utf-8", "replace")
+                except Exception:  # noqa: BLE001
+                    continue
+        sn = re.search(r'<p[^>]*>(.*?)</p>', blk, re.S)
+        out.append({"url": unquote(url) if url.startswith("http%3A") or url.startswith("https%3A") else url,
+                    "title": _strip_tags(m.group(2)), "snippet": _strip_tags(sn.group(1)) if sn else ""})
+    return out
+
+
+def _mojeek(page: str) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for blk in re.findall(r'<li[^>]*>(.*?)</li>', page, re.S):
+        m = re.search(r'<a[^>]+class="title"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', blk, re.S) or \
+            re.search(r'<a[^>]+href="([^"]+)"[^>]+class="title"[^>]*>(.*?)</a>', blk, re.S)
+        if not m:
+            continue
+        sn = re.search(r'<p class="s"[^>]*>(.*?)</p>', blk, re.S)
+        out.append({"url": html.unescape(m.group(1)), "title": _strip_tags(m.group(2)),
+                    "snippet": _strip_tags(sn.group(1)) if sn else ""})
     return out
 
 
@@ -718,36 +762,42 @@ def _fallback_search(page: str) -> list[dict[str, str]]:
 
 
 async def search_web(query: str, n: int = 5) -> list[dict[str, str]]:
+    """Suchmaschinen der Reihe nach probieren (DuckDuckGo Lite/HTML, Bing, Mojeek, Google), bis eine Treffer liefert."""
     results: list[dict[str, str]] = []
     errors: list[str] = []
+    backends: list[tuple[str, str, Any, Any]] = [
+        ("POST", "https://lite.duckduckgo.com/lite/", {"q": query, "kl": "ch-de"}, _ddg_lite),
+        ("POST", "https://html.duckduckgo.com/html/", {"q": query, "kl": "ch-de"}, _ddg_html),
+        ("GET", "https://www.bing.com/search", {"q": query, "setlang": "de", "cc": "CH"}, _bing),
+        ("GET", "https://www.mojeek.com/search", {"q": query}, _mojeek),
+        ("GET", "https://www.google.com/search", {"q": query, "udm": "14", "hl": "de"}, _fallback_search),
+    ]
     async with httpx.AsyncClient(timeout=httpx.Timeout(15, connect=8), follow_redirects=True, trust_env=False,
-                                 headers={"User-Agent": UA, "Accept-Language": "de-CH,de;q=0.9"}) as c:
-        for url, parse in (("https://lite.duckduckgo.com/lite/", _ddg_lite),
-                           ("https://html.duckduckgo.com/html/", _ddg_html)):
-            for attempt in range(3):
+                                 headers={"User-Agent": UA, "Accept-Language": "de-CH,de;q=0.9,en;q=0.6",
+                                          "Accept": "text/html,application/xhtml+xml"}) as c:
+        for method, url, params, parse in backends:
+            host = urlparse(url).hostname or url
+            for attempt in range(2):
                 try:
-                    r = await c.post(url, data={"q": query, "kl": "ch-de"})
+                    r = await (c.post(url, data=params) if method == "POST" else c.get(url, params=params))
+                except httpx.HTTPError as exc:
+                    errors.append(f"{host}: {type(exc).__name__}")
+                else:
                     if r.status_code == 200:
-                        results = parse(r.text)
+                        try:
+                            results = parse(r.text)
+                        except Exception:  # noqa: BLE001
+                            results = []
                         if results:
                             break
-                    errors.append(f"{urlparse(url).hostname}: HTTP {r.status_code}")
-                except httpx.HTTPError as exc:
-                    errors.append(f"{urlparse(url).hostname}: {type(exc).__name__}")
-                if attempt < 2:
-                    await asyncio.sleep(0.25 * (attempt + 1))
+                        errors.append(f"{host}: keine lesbaren Treffer")
+                        break  # Seite kam an, aber ohne Treffer/gesperrt: nicht nochmal dasselbe fragen
+                    errors.append(f"{host}: HTTP {r.status_code}" + (" (Anfrage als Bot erkannt)" if r.status_code in (202, 403, 429) else ""))
+                    if r.status_code in (202, 403, 429):
+                        break  # Sperre: Wiederholen bringt nichts, gleich die nächste Suchmaschine
+                await asyncio.sleep(0.3)
             if results:
                 break
-        if not results:
-            url = "https://www.google.com/search"
-            try:
-                r = await c.get(url, params={"q": query, "udm": "14", "hl": "de"})
-                if r.status_code == 200:
-                    results = _fallback_search(r.text)
-                else:
-                    errors.append(f"{urlparse(url).hostname}: HTTP {r.status_code}")
-            except httpx.HTTPError as exc:
-                errors.append(f"{urlparse(url).hostname}: {type(exc).__name__}")
     clean: list[dict[str, str]] = []
     seen: set[str] = set()
     for r in results:
