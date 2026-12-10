@@ -1255,13 +1255,26 @@
   });
 
   function splitThink(text) {
-    // <think>...</think> aus dem Antworttext herausloesen (z. B. Qwen3 über OpenVINO)
-    let think = "", rest = text;
-    const m = rest.match(/^\s*<think>([\s\S]*?)(<\/think>|$)/);
-    if (m) { think = m[1]; rest = m[2] ? rest.slice(m[0].length) : ""; return { think, rest, open: !m[2] }; }
-    const i = rest.indexOf("</think>");  // Denkblock wurde schon in der Vorlage geöffnet
-    if (i >= 0 && !rest.slice(0, i).includes("<think>")) return { think: rest.slice(0, i), rest: rest.slice(i + 8), open: false };
-    return { think, rest, open: false };
+    // Alle <think>...</think>-Blöcke aus dem Antworttext herauslösen (z. B. Qwen3 über OpenVINO).
+    // Mit Werkzeugen entsteht pro Runde ein eigener Denkblock (vor und nach der Websuche), deshalb nicht nur am Anfang.
+    let rest = text || "", open = false;
+    const parts = [];
+    // Denkblock wurde schon in der Vorlage geöffnet: erstes </think> ohne <think> davor
+    const c0 = rest.indexOf("</think>");
+    if (c0 >= 0 && !rest.slice(0, c0).includes("<think>")) { parts.push(rest.slice(0, c0)); rest = rest.slice(c0 + 8); }
+    for (;;) {
+      const i = rest.indexOf("<think>");
+      if (i < 0) break;
+      const j = rest.indexOf("</think>", i + 7);
+      if (j < 0) { parts.push(rest.slice(i + 7)); rest = rest.slice(0, i); open = true; break; }
+      parts.push(rest.slice(i + 7, j));
+      rest = rest.slice(0, i) + rest.slice(j + 8);
+    }
+    // Ein angefangenes "<think" am Ende des Streams noch nicht als Text anzeigen
+    const tail = rest.match(/<\/?t?h?i?n?k?$/);
+    if (tail && open === false && /<\/?t[hink]*$|<\/?$/.test(rest)) rest = rest.slice(0, tail.index);
+    const think = parts.map(x => x.trim()).filter(Boolean).join("\n\n");
+    return { think, rest: rest.replace(/^\s+/, ""), open };
   }
 
   // ---- Schnellbefehle (/übersetzen, /zusammenfassen …)
@@ -1339,12 +1352,19 @@
       ${s.tps ? `<span title="Geschwindigkeit">${ic("zap", "sm")} ${s.tps.toFixed(1).replace(".", ",")} Tokens/s</span>` : ""}<span>${fmtNum(s.tokens)} Tokens</span>
       ${msg.model && !noModel ? `<span>${esc(msg.model)}</span>` : ""}${msg.stopped ? "<span>(gestoppt)</span>" : ""}</div>`;
   }
+  function toolHint(t) {
+    // Kurzer Hinweis in der Kopfzeile: Suchbegriff bzw. Adresse
+    let a = t.args;
+    if (typeof a === "string") { try { a = JSON.parse(a); } catch (e) { a = {}; } }
+    const v = a && (t.name === "web_search" ? a.query : t.name === "fetch_page" ? a.url : "");
+    return v ? `: „${esc(String(v).slice(0, 80))}“` : "";
+  }
   function answerBody(msg, streaming) {
     const sp = splitThink(msg.content || "");
     const think = (msg.reasoning || "") + sp.think;
     const thinkOpen = streaming && (!sp.rest || sp.open);
     const thinkHtml = think.trim() ? `<details class="think" ${thinkOpen ? "open" : ""}><summary>Gedankengang${thinkOpen ? " …" : ""}</summary><div class="think-body">${esc(think.trim())}</div></details>` : "";
-    const tools = (msg.tools || []).map(t => `<details class="tool-call"><summary>${ic(TOOL_ICONS[t.name] || "wrench", "sm")} ${esc(TOOL_NAMES[t.name] || t.name)}${t.error ? " – Fehler" : ""}</summary><pre>${esc(typeof t.args === "string" ? t.args : JSON.stringify(t.args || {}, null, 1))}\n→ ${esc(String(t.error || t.result || "").slice(0, 4000))}</pre></details>`).join("");
+    const tools = (msg.tools || []).map(t => `<details class="tool-call"><summary>${ic(TOOL_ICONS[t.name] || "wrench", "sm")} ${esc(TOOL_NAMES[t.name] || t.name)}${toolHint(t)}${t.error ? " – Fehler" : ""}</summary><pre>${esc(typeof t.args === "string" ? t.args : JSON.stringify(t.args || {}, null, 1))}\n→ ${esc(String(t.error || t.result || "").slice(0, 4000))}</pre></details>`).join("");
     const files = (msg.files_out || []).map(f => {
       const image = /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(f.name || "");
       return `<a class="file-out${image ? " preview" : ""}" href="${esc(f.url)}" download="${esc(f.name)}">${image
