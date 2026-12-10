@@ -1030,3 +1030,10 @@ button.source:hover { border-color: var(--accent); color: var(--text); }
   .toasts { left: 10px; right: 10px; bottom: 74px; max-width: none; }
   .talk-btn { width: 96px; height: 96px; }
 }
+
+/* Speicher aufräumen (Einstellungen) */
+.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+.tbl th, .tbl td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border, #2a3140); white-space: nowrap; }
+.tbl td.num { text-align: right; }
+.tbl td:first-child { white-space: normal; word-break: break-all; }
+.btn.sm { padding: 3px 10px; font-size: 12px; }

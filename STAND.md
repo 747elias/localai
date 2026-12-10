@@ -17,14 +17,18 @@ Alle aufgezählten Features einbauen, nicht nur die mit Stern, und die Weboberfl
 
 ## In Arbeit: Phase 7, Modelle & Leistung
 
+Fertig (noch nicht auf Windows getestet):
+- Tempo testen (Benchmark pro Modell und Gerät)
+- automatisches Entladen bei Leerlauf und Favoriten beim Start laden
+- Speicher aufräumen (Übersicht, Löschen am längsten ungenutzter Modelle)
+- Fix: OpenVINO-Engine-Update sperrte DLL-Dateien und liess eine kaputte Installation zurück
+
 Offen:
-- Benchmark (Tokens/s je Modell und Gerät)
 - NPU-int4-Umwandlung
-- automatisches Entladen und Favoriten beim Start laden
 - Speculative Decoding
 - Assistent „Welches Modell passt zu mir?“
 - Hinweis auf neue Modellversionen
-- Speicher aufräumen und Modellordner verschieben
+- Modellordner verschieben
 
 **Phase 5:** auf `main` gepusht. Die angeforderten Qwen-Modelltests konnten in dieser Umgebung nicht
 ausgeführt werden, ohne `models/` anzufassen.

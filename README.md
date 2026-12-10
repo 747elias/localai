@@ -443,6 +443,19 @@ dann bei Bedarf direkt von der SSD.
   Antwort** danach dauert noch einmal länger (gemessen: ca. 50 s bis zum ersten Wort), weil die gebrauchten
   Teile erst dann von der SSD kommen – ab der zweiten Antwort geht es deutlich schneller.
 
+## Modelle verwalten: Tempo, Leerlauf, Favoriten, Speicher
+
+* **Tempo testen:** Auf der Karte eines geladenen Chat-Modells (Reiter „Meine Modelle“) den Knopf „Tempo testen“ drücken.
+  Das Modell schreibt kurz (ca. 128 Tokens). Das Ergebnis erscheint als Meldung und fliesst in die Anzeige
+  „Ø Tokens/s“ pro Gerät ein. So lassen sich CPU, GPU und NPU direkt vergleichen.
+* **Automatisches Entladen:** Einstellungen & System → „Automatisches Entladen“. Nach der eingestellten Zeit ohne
+  Benutzung (mindestens 5 Minuten) wird das Modell entladen und der Arbeitsspeicher frei. Während eine Antwort
+  läuft, wird nie entladen. 0 schaltet die Funktion aus.
+* **Favoriten beim Start laden:** Einstellungen & System → Haken setzen. Beim Programmstart werden alle Favoriten (★)
+  nacheinander mit den zuletzt benutzten Einstellungen (Gerät, Kontext) geladen. Bildmodelle werden übersprungen.
+* **Speicher aufräumen:** Einstellungen & System → „Speicher anzeigen“. Zeigt die Grösse aller Modelle und der
+  Zwischenspeicher sowie den freien Platz. Am längsten ungenutzte Modelle stehen oben und lassen sich dort löschen.
+
 ## Geräte – was läuft wo?
 
 | Modellformat | Engine | Geräte |
@@ -699,3 +712,13 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
 * **Handy-Ansicht**: reines CSS (`@media (max-width: 700px)`): kompakte Kopfzeile, wischbare Tabs,
   einklappbare Chat-Liste, Eingabefelder mit 16px (kein Auto-Zoom auf dem iPhone), Datei-Tabellen als
   Karten. Auf Touch-Geräten macht Enter im Chat eine neue Zeile, gesendet wird mit dem Knopf.
+
+### Modelle verwalten (Phase 7)
+
+* `app/housekeeping.py` enthält die Logik. Das Entladen bei Leerlauf prüft alle 30 s `last_used` jeder Engine und
+  überspringt Modelle mit laufender Antwort (`CHAT_JOBS`). Der Wert `auto_unload_minutes` liegt in `data/config.json`.
+* Favoriten beim Start: `autoload_favorites`. Die zuletzt benutzten Einstellungen merkt sich `last_loads` (max. 200 Modelle).
+* Tempo-Test: feste Aufgabe, Denken aus, 128 Tokens; Ergebnis wird mit `stats.record` wie eine normale Antwort eingerechnet.
+* OpenVINO-Engine-Update: Das Update führt nur `uv lock --upgrade-package …` aus und startet LocalAI neu. Das eigentliche
+  `uv sync` macht der Start, wenn kein Prozess mehr OpenVINO-Dateien sperrt (sonst „Zugriff verweigert“ unter Windows).
+

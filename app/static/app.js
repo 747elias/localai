@@ -410,6 +410,7 @@
         <div class="btns">
           <button class="btn primary load">${state === "ready" ? "Neu laden" : "Laden"}</button>
           <button class="btn unload" ${isCur && state !== "idle" ? "" : "disabled"}>Entladen</button>
+          <button class="btn bench" ${isCur && state === "ready" && !media ? "" : "disabled"} title="Misst die Geschwindigkeit mit einer kurzen Aufgabe (ca. 128 Tokens)">Tempo testen</button>
           <button class="btn danger del">Löschen</button>
         </div>
         <div class="ssd-slot"></div>
@@ -566,6 +567,14 @@
         toast(r.favorite ? `★ ${m.name} ist jetzt ein Favorit.` : `${m.name} ist kein Favorit mehr.`, "ok");
         loadModels();
       } catch (e) { toast(e.message, "error"); }
+    });
+    $(".bench", card).addEventListener("click", async (ev) => {
+      const b = ev.currentTarget; b.disabled = true; const t0 = b.textContent; b.textContent = "Test läuft …";
+      try {
+        const r = await api("/api/models/benchmark", { body: { id: m.id } });
+        toast(r.tps ? `${m.name}: ${fmtTps(r.tps)} Tokens/s auf ${r.device} · ${r.ttft.toFixed(1).replace(".", ",")} s bis 1. Token` : "Test beendet, aber zu kurz für eine Messung.", "ok");
+        loadModels();
+      } catch (e) { toast(e.message, "error"); b.disabled = false; b.textContent = t0; }
     });
     $(".unload", card).addEventListener("click", async () => {
       try { await api("/api/models/unload", { body: { id: m.id } }); await pollStatus(); loadModels(); } catch (e) { toast(e.message, "error"); }
@@ -2794,13 +2803,31 @@
 
   $("#updateEnginesBtn").addEventListener("click", async () => {
     if (engList().length && !confirmBox("Die geladenen Modelle werden dafür entladen. Fortfahren?")) return;
+    try { S.engOldPid = (await api("/api/health")).pid; } catch { S.engOldPid = null; }
     try { await api("/api/engines/update", { body: {} }); toast("Engine-Update gestartet …"); pollStatus(); }
     catch (err) { toast(err.message, "error"); }
   });
 
+  async function waitForEngineRestart() {
+    if (S.waitingRestart) return;
+    S.waitingRestart = true;
+    for (let i = 0; i < 300; i++) {  // bis zu 5 Minuten: uv installiert beim Neustart die neuen OpenVINO-Pakete
+      await new Promise(r => setTimeout(r, 1000));
+      try { const h = await (await fetch("/api/health", { cache: "no-store" })).json(); if (S.engOldPid == null || h.pid !== S.engOldPid) { location.reload(); return; } } catch { /* noch nicht bereit */ }
+    }
+    S.waitingRestart = false;
+    $("#updateStatus").innerHTML = `<div class="note warn">LocalAI ist noch nicht wieder erreichbar. Bitte ${START()} erneut starten.</div>`;
+  }
+
   function renderUpdate(u) {
     const box = $("#updateStatus");
-    $("#updateEnginesBtn").disabled = u.running;
+    $("#updateEnginesBtn").disabled = u.running || u.restarting;
+    if (u.restarting) {
+      box.innerHTML = (u.results || []).map(r => `<div style="color:var(--green)">✓ ${esc(r)}</div>`).join("") +
+        '<div><span class="spinner"></span> LocalAI startet neu und installiert OpenVINO (kann ein paar Minuten dauern) …</div>';
+      waitForEngineRestart();
+      return;
+    }
     if (u.running) {
       box.innerHTML = `<span class="spinner"></span> ${esc(u.step)} ${u.message ? "– " + esc(u.message) : ""}
         ${u.progress != null ? `<div class="progress"><div style="width:${(u.progress * 100).toFixed(1)}%"></div></div>` : ""}`;
@@ -2815,6 +2842,8 @@
       const d = await api("/api/settings");
       $("#tokenStatus").textContent = d.hf_token_set ? `Token gespeichert (${d.hf_token_preview})` : "Kein Token gespeichert.";
       if (document.activeElement !== $("#ramReserve")) $("#ramReserve").value = d.ram_reserve_mb;
+      if (document.activeElement !== $("#autoUnload")) $("#autoUnload").value = d.auto_unload_minutes || 0;
+      $("#autoloadFav").checked = !!d.autoload_favorites;
     } catch (e) { /* */ }
   }
   $("#saveTokenBtn").addEventListener("click", async () => {
@@ -2828,6 +2857,34 @@
     if (!(v >= 0)) { toast("Bitte eine Zahl in MB eingeben.", "error"); return; }
     if (v < 300 && !confirmBox("Weniger als 300 MB Reserve kann den Rechner bei vollem RAM hängen lassen. Trotzdem speichern?")) return;
     try { await api("/api/settings", { body: { ram_reserve_mb: v } }); toast(`RAM-Reserve: ${v} MB`, "ok"); loadSettings(); } catch (e) { toast(e.message, "error"); }
+  });
+  $("#saveAutoUnloadBtn").addEventListener("click", async () => {
+    const v = Math.round(+$("#autoUnload").value || 0);
+    try {
+      const d = await api("/api/settings", { body: { auto_unload_minutes: v } });
+      toast(d.auto_unload_minutes ? `Modelle werden nach ${d.auto_unload_minutes} Minuten Leerlauf entladen.` : "Automatisches Entladen ist aus.", "ok");
+      loadSettings();
+    } catch (e) { toast(e.message, "error"); }
+  });
+  $("#autoloadFav").addEventListener("change", async (ev) => {
+    try { await api("/api/settings", { body: { autoload_favorites: ev.target.checked } }); toast(ev.target.checked ? "Favoriten werden beim Start geladen." : "Favoriten werden nicht mehr automatisch geladen.", "ok"); }
+    catch (e) { toast(e.message, "error"); }
+  });
+  $("#storageBtn").addEventListener("click", async () => {
+    const box = $("#storageBox"); box.innerHTML = '<span class="spinner"></span> Wird berechnet …';
+    try {
+      const d = await api("/api/storage");
+      const rows = d.models.map(m => `<tr><td>${esc(m.name)}</td><td class="num">${fmtBytes(m.size)}</td>
+        <td>${m.days_unused == null ? "nie benutzt" : m.days_unused === 0 ? "heute" : `vor ${m.days_unused} Tag${m.days_unused === 1 ? "" : "en"}`}</td>
+        <td><button class="btn danger sm" data-del="${esc(m.id)}" data-name="${esc(m.name)}" data-size="${m.size}">Löschen</button></td></tr>`).join("");
+      box.innerHTML = `<p class="small-text">Modelle: <b>${fmtBytes(d.models_total)}</b> · OpenVINO-Zwischenspeicher: <b>${fmtBytes(d.cache.openvino)}</b> ·
+        Download-Zwischenspeicher: <b>${fmtBytes(d.cache.hf)}</b> · Freier Platz: <b>${fmtBytes(d.disk.free)}</b> von ${fmtBytes(d.disk.total)}</p>
+        ${rows ? `<div style="overflow-x:auto"><table class="tbl"><thead><tr><th>Modell</th><th>Grösse</th><th>Zuletzt benutzt</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : "<p class=\"muted\">Keine Modelle vorhanden.</p>"}`;
+      box.querySelectorAll("[data-del]").forEach(b => b.addEventListener("click", async () => {
+        if (!confirmBox(`Modell „${b.dataset.name}“ (${fmtBytes(+b.dataset.size)}) wirklich von der Festplatte löschen?`)) return;
+        try { await api("/api/models/delete", { body: { id: b.dataset.del } }); toast("Modell gelöscht.", "ok"); $("#storageBtn").click(); } catch (e) { toast(e.message, "error"); }
+      }));
+    } catch (e) { box.innerHTML = ""; toast(e.message, "error"); }
   });
   $("#clearTokenBtn").addEventListener("click", async () => { await api("/api/settings", { body: { hf_token: "" } }); toast("Token entfernt.", "ok"); loadSettings(); });
 

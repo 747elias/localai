@@ -23,7 +23,7 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import (APP_VERSION, chats, config, devices, engines, export, gallery, hf, imgtools, knowledge, lan, media,
+from . import (APP_VERSION, chats, config, devices, engines, export, gallery, hf, housekeeping, imgtools, knowledge, lan, media,
                models,
                monitor, proc, runner, selftest, selfupdate, stats, store, tooljobs, tools as chat_tools, voice)
 from .paths import (IS_WINDOWS, START_SCRIPT, LOGS_DIR, OV_CACHE_DIR, OV_DIR, ROOT, STATIC_DIR, ensure_dirs,
@@ -53,6 +53,8 @@ async def lifespan(app: FastAPI):  # noqa: ANN201
         log.exception("Chats konnten nicht geladen werden")
     monitor.start()
     manager.start_watchdog()
+    housekeeping.start_idle_watch(manager, _busy_model_ids)
+    threading.Thread(target=_autoload_favorites, daemon=True, name="autoload-favorites").start()
     imgtools.set_device(str(config.load().get("tools_device") or "AUTO"))
     if voice.settings()["voice_autostart"] and voice.scan():
         threading.Thread(target=_voice_autostart, daemon=True, name="voice-autostart").start()
@@ -63,6 +65,42 @@ async def lifespan(app: FastAPI):  # noqa: ANN201
     log.info("Webserver wird beendet - räume auf ...")
     _stop_everything()
     proc.clear_server_entry()
+
+
+def _busy_model_ids() -> set[str]:
+    """Modelle, mit denen gerade eine Antwort erzeugt wird (werden nie wegen Leerlauf entladen)."""
+    return {str(j.model.get("id")) for j in list(CHAT_JOBS.values()) if not j.done and j.model.get("id")}
+
+
+def _autoload_favorites() -> None:
+    """Optional: Favoriten beim Programmstart laden (Einstellung 'Favoriten beim Start laden')."""
+    try:
+        cfg = config.load()
+        if not cfg.get("autoload_favorites"):
+            return
+        for _ in range(60):  # Geräteerkennung abwarten (max. 60 s)
+            if devices.snapshot()["detected"]:
+                break
+            time.sleep(1)
+        known = {m["id"]: m for m in models.scan()}
+        for mid, device, ctx in housekeeping.autoload_plan(cfg, known):
+            m = known[mid]
+            fmt_ok = ["CPU", "GPU"] if m["format"] == "gguf" or m.get("vlm") else ["CPU", "GPU", "NPU"]
+            dev = (device or default_device(m["format"])).upper()
+            if dev not in fmt_ok:
+                dev = default_device(m["format"])
+            try:
+                load_model({"id": mid, "device": dev, "ctx": ctx or (4096 if dev == "NPU" else 8192)})
+                log.info("Favorit beim Start geladen: %s (%s)", mid, dev)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Favorit %s konnte nicht automatisch geladen werden: %s", mid, exc)
+            # nacheinander laden, sonst konkurrieren die Modelle um RAM
+            for _ in range(900):
+                if not any(e.state["state"] == "loading" for e in manager.list()):
+                    break
+                time.sleep(1)
+    except Exception:  # noqa: BLE001
+        log.exception("Automatisches Laden der Favoriten fehlgeschlagen")
 
 
 BOOT_ID = f"{os.getpid()}-{int(time.time())}"  # ändert sich bei jedem Programmstart
@@ -232,6 +270,10 @@ def load_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     ssd = _ssd_options(payload.get("ssd"), m)
     eng = manager.load(m, device, ctx, ngl, bool(payload.get("mmproj", True)), ssd)
     stats.touch(m["id"])
+    try:
+        housekeeping.remember_load(m["id"], device, ctx)
+    except Exception:  # noqa: BLE001
+        log.debug("Lade-Einstellungen nicht gemerkt", exc_info=True)
     return {"ok": True, "engine": eng.status()}
 
 
@@ -2273,7 +2315,9 @@ def get_settings() -> dict[str, Any]:
     cfg = config.load()
     tok = cfg.get("hf_token") or ""
     return {"hf_token_set": bool(tok), "hf_token_preview": (tok[:4] + "..." + tok[-3:]) if len(tok) > 8 else "",
-            "ram_reserve_mb": int(cfg.get("ram_reserve_mb", 500))}
+            "ram_reserve_mb": int(cfg.get("ram_reserve_mb", 500)),
+            "auto_unload_minutes": int(cfg.get("auto_unload_minutes") or 0),
+            "autoload_favorites": bool(cfg.get("autoload_favorites"))}
 
 
 @app.post("/api/settings")
@@ -2286,8 +2330,45 @@ def set_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
             upd["ram_reserve_mb"] = max(0, min(int(payload["ram_reserve_mb"]), 16384))
         except (TypeError, ValueError) as exc:
             raise HTTPException(400, "Ungültige RAM-Reserve.") from exc
+    if "auto_unload_minutes" in payload:
+        try:
+            v = int(payload["auto_unload_minutes"] or 0)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "Ungültige Minutenzahl.") from exc
+        upd["auto_unload_minutes"] = 0 if v <= 0 else max(housekeeping.IDLE_MIN_MINUTES,
+                                                          min(v, housekeeping.IDLE_MAX_MINUTES))
+    if "autoload_favorites" in payload:
+        upd["autoload_favorites"] = bool(payload["autoload_favorites"])
     config.save(upd)
     return get_settings()
+
+
+@app.get("/api/storage")
+def storage_info() -> dict[str, Any]:
+    """Speicher-Übersicht: Modelle (nach 'am längsten ungenutzt' sortiert), Zwischenspeicher, freier Platz."""
+    return housekeeping.storage_report(models.scan())
+
+
+@app.post("/api/models/benchmark")
+def benchmark_model(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Kurzer Geschwindigkeitstest (ca. 128 Tokens) mit einem geladenen Chat-Modell."""
+    eng = manager.get(str(payload.get("id") or "")) or None
+    if eng is None or eng.state["state"] != "ready":
+        raise HTTPException(409, "Das Modell ist nicht geladen.")
+    if eng.state.get("kind") in ("image", "video"):
+        raise HTTPException(400, "Der Test gilt nur für Chat-Modelle.")
+    if eng.state["model_id"] in _busy_model_ids():
+        raise HTTPException(409, "Das Modell beantwortet gerade eine Frage. Bitte warten.")
+    base = eng.base_url()
+    if not base:
+        raise HTTPException(409, "Das Modell ist nicht bereit.")
+    eng.last_used = time.time()
+    try:
+        res = housekeeping.run_benchmark(base, eng.state, thinking_params("off", eng.state))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"Test fehlgeschlagen: {exc}") from exc
+    eng.last_used = time.time()
+    return {"ok": True, **res}
 
 
 @app.post("/api/cache/clear")
@@ -2333,7 +2414,7 @@ def run_selftest() -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- Engines aktualisieren
 UPDATE: dict[str, Any] = {"running": False, "step": "", "progress": None, "message": "", "error": None,
-                          "finished_at": None, "proc": None, "results": []}
+                          "finished_at": None, "proc": None, "results": [], "restarting": False}
 UPDATE_LOG = LOGS_DIR / "update.log"
 
 
@@ -2346,6 +2427,7 @@ def _ulog(msg: str) -> None:
 def _update_worker(parts: list[str]) -> None:
     results: list[str] = []
     errors: list[str] = []
+    restart_after = False
     try:
         UPDATE_LOG.write_text("", encoding="utf-8")
         _ulog("Engine-Update gestartet: " + ", ".join(parts))
@@ -2421,8 +2503,11 @@ def _update_worker(parts: list[str]) -> None:
                 errors.append("openvino-genai: uv nicht gefunden")
             else:
                 kw: dict[str, Any] = {"creationflags": 0x08000000} if IS_WINDOWS else {}
+                # Nur "uv lock": das ändert uv.lock, aber nicht die laufende Umgebung. Das eigentliche "uv sync"
+                # macht start.bat/start.sh beim Neustart, wenn kein Prozess mehr OpenVINO-Dateien sperrt
+                # (sonst: "Zugriff verweigert" und eine halb ersetzte, kaputte Installation).
                 cmds = [[uv, "lock", "--upgrade-package", "openvino-genai", "--upgrade-package", "openvino",
-                         "--upgrade-package", "openvino-tokenizers"], [uv, "sync"]]
+                         "--upgrade-package", "openvino-tokenizers"]]
                 ok = True
                 for cmd in cmds:
                     _ulog("$ " + " ".join(Path(cmd[0]).name if i == 0 else c for i, c in enumerate(cmd)))
@@ -2440,7 +2525,8 @@ def _update_worker(parts: list[str]) -> None:
                                       "Details im Update-Log")
                         break
                 if ok:
-                    results.append("openvino-genai: aktualisiert (uv lock --upgrade + uv sync)")
+                    restart_after = True
+                    results.append("openvino-genai: neue Version vorgemerkt, wird beim Neustart installiert")
                     _ulog(results[-1])
         UPDATE["step"] = "Geräte neu erkennen"
         devices.detect(force=True)
@@ -2451,6 +2537,11 @@ def _update_worker(parts: list[str]) -> None:
         UPDATE.update({"running": False, "step": "", "progress": None, "message": "",
                        "error": "\n".join(errors) or None, "results": results, "finished_at": time.time()})
         _ulog("Fertig. " + ("Fehler: " + "; ".join(errors) if errors else "Alles erfolgreich."))
+        if restart_after and not errors and not STATE["shutting_down"]:
+            _ulog("LocalAI startet neu, um OpenVINO zu installieren ...")
+            UPDATE["restarting"] = True
+            STATE["shutting_down"] = True
+            _exit_soon(selfupdate.RESTART_CODE)
 
 
 @app.post("/api/engines/update")

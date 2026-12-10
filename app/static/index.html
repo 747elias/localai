@@ -503,6 +503,19 @@
                   Laden ab bzw. stoppt das Modell – damit der Rechner nicht hängt. Auch die RAM-Ampel rechnet mit dieser Reserve.</p>
                 <div class="row gap"><input type="number" id="ramReserve" min="0" max="16384" step="100" style="width:110px"> MB
                   <button class="btn" id="saveReserveBtn">Speichern</button></div>
+                <h3 style="margin-top:18px">Automatisches Entladen</h3>
+                <p class="muted small-text">Ein Modell, das so lange nicht benutzt wurde, wird entladen und gibt den Arbeitsspeicher frei.
+                  Während eine Antwort läuft, wird nie entladen. 0 = aus, mindestens 5 Minuten.</p>
+                <div class="row gap"><input type="number" id="autoUnload" min="0" max="1440" step="5" style="width:110px"> Minuten
+                  <button class="btn" id="saveAutoUnloadBtn">Speichern</button></div>
+                <h3 style="margin-top:18px">Favoriten beim Start laden</h3>
+                <p class="muted small-text">LocalAI lädt beim Programmstart alle Favoriten (★) nacheinander, mit den zuletzt benutzten Einstellungen
+                  (Gerät, Kontext). Bildmodelle werden dabei übersprungen.</p>
+                <label class="row gap"><input type="checkbox" id="autoloadFav"> Favoriten beim Start automatisch laden</label>
+                <h3 style="margin-top:18px">Speicher aufräumen</h3>
+                <p class="muted small-text">Zeigt, wie viel Platz Modelle und Zwischenspeicher belegen. Am längsten nicht benutzte Modelle stehen oben.</p>
+                <div class="row gap wrap"><button class="btn" id="storageBtn">Speicher anzeigen</button></div>
+                <div id="storageBox" style="margin-top:8px"></div>
               </div>
               <div class="panel">
                 <h3><svg class="ic"><use href="#i-key-round"/></svg>Hugging Face Token</h3>
