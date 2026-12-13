@@ -128,6 +128,11 @@ Oben gibt es vier Bereiche: **Chat** (Startseite), **Meine Modelle**, **Modelle 
   Änderungen erscheinen nach wenigen Sekunden überall. Läuft auf einem Gerät gerade eine Antwort, kann
   man ihr auf den anderen live zuschauen. Die fertige Antwort wird auch dann gespeichert, wenn der
   Browser, der sie gestartet hat, schon zu ist (z. B. Handy gesperrt).
+  **Mehrere Chats verwalten**: Über **Auswählen** neben der Chat-Suche erscheinen Kontrollkästchen.
+  Einzelne Chats anklicken oder mit **Alle auswählen** die ganze Liste markieren; bei einer Suche werden nur
+  die sichtbaren Treffer markiert. **In Ordner** verschiebt die Auswahl in einen bestehenden oder neuen
+  Ordner oder nimmt sie mit **Ohne Ordner** heraus. **Löschen** entfernt die Auswahl nach einer
+  Sicherheitsabfrage, einschliesslich ihrer Bilder und Videos. **×** beendet den Auswahlmodus.
 * **Einstellungen & System**: Hardware, „Engines aktualisieren“, LocalAI-Version, HF-Token, 🎤 Spracheingabe,
   Diagnose, Live-Log.
 * **Werkzeuge im Chat**: Mit dem Schraubenschlüssel im Eingabefeld pro Chat Rechner/Datum/Einheiten und
@@ -568,6 +573,8 @@ OpenVINO-Modelle (Ordner mit `openvino_model.xml`) in einen Unterordner von `mod
   beim ersten Öffnen einmalig übernommen (`POST /api/chats/import`). Unterbrochene Antworten (Neustart
   während einer Antwort) werden beim Start als abgebrochen markiert. Pro Gerät bleibt nur, welcher
   Chat gerade offen ist.
+  Die Mehrfachauswahl ist rein lokaler Browser-Zustand und verwendet dieselben `PUT`-/`DELETE`-Aufrufe
+  wie Einzelaktionen; Ordner und Löschmarken synchronisieren deshalb weiterhin über den Server.
 * **Self-Update** (`app/selfupdate.py`): Prüfung einmal bei jedem Programmstart im Hintergrund (nur prüfen);
   die Weboberfläche fragt einmal pro Start (Kennung `boot`), installiert wird nur nach Zustimmung. Neueste
   Version über die GitHub-API (`commits/main`, Ersatz:

@@ -14,6 +14,7 @@
     status: null, models: [], availability: null, stopped: false, hubKind: "gguf",
     gen: {}, downloads: [], prevDownloadStates: {}, chats: [], activeChat: LS.get("activeChat", null),
     chatRev: 0, chatEpoch: "", chatsLoaded: false, synced: {}, dirty: new Set(),
+    chatSelecting: false, selectedChats: new Set(),
     generating: false, abort: null, attachment: null, attachments: [], recommended: [],
   };
 
@@ -1050,6 +1051,7 @@
     }
     for (const id of d.deleted || []) {
       const i = S.chats.findIndex(c => c.id === id);
+      S.selectedChats.delete(id);
       if (i < 0) continue;
       if (S.gen[id]) abortGen(S.gen[id]);
       S.chats.splice(i, 1); delete S.synced[id]; S.dirty.delete(id);
@@ -1080,6 +1082,7 @@
     return c;
   }
   $("#newChatBtn").addEventListener("click", () => {
+    if (S.chatSelecting) setChatSelection(false);
     const cur = currentChat();
     if (cur && !cur.messages.length) { closeChatList(); if (!TOUCH) $("#input").focus(); return; }  // schon ein leerer Chat offen
     newChat(); closeChatList();
@@ -1115,11 +1118,40 @@
     visibleChats().forEach(c => { if (c.folder) set.add(c.folder); });
     return [...set].sort((a, b) => a.localeCompare(b, "de"));
   }
+  function matchingChats() {
+    const q = ($("#chatSearch").value || "").trim().toLowerCase();
+    return visibleChats().filter(c => !q || c.title.toLowerCase().includes(q) ||
+      c.messages.some(m => searchText(m).toLowerCase().includes(q)));
+  }
+  function updateChatSelection() {
+    const visible = new Set(S.chats.map(c => c.id));
+    for (const id of S.selectedChats) if (!visible.has(id)) S.selectedChats.delete(id);
+    const matches = matchingChats(), chosen = matches.filter(c => S.selectedChats.has(c.id));
+    $("#selectAllChats").checked = !!matches.length && chosen.length === matches.length;
+    $("#selectAllChats").indeterminate = chosen.length > 0 && chosen.length < matches.length;
+    $("#selectAllChats").disabled = !matches.length;
+    $("#selectAllChatsLabel").textContent = ($("#chatSearch").value || "").trim() ? "Treffer auswählen" : "Alle auswählen";
+    $("#selectedChatCount").textContent = `${S.selectedChats.size} ausgewählt`;
+    $("#moveSelectedChats").disabled = !S.selectedChats.size;
+    $("#deleteSelectedChats").disabled = !S.selectedChats.size;
+  }
+  function setChatSelection(on) {
+    S.chatSelecting = on && S.chatsLoaded;
+    if (!on) S.selectedChats.clear();
+    closeMenu();
+    renderChatList();
+  }
+  function toggleChatSelection(id) {
+    if (S.selectedChats.has(id)) S.selectedChats.delete(id); else S.selectedChats.add(id);
+    renderChatList();
+  }
   function chatItemHtml(c, extra) {
-    return `<div class="chat-item ${c.id === S.activeChat ? "active" : ""}" data-id="${c.id}">
+    const selected = S.chatSelecting && S.selectedChats.has(c.id);
+    return `<div class="chat-item ${c.id === S.activeChat && !S.chatSelecting ? "active" : ""} ${selected ? "selected" : ""}" data-id="${c.id}" ${S.chatSelecting ? `role="checkbox" aria-checked="${selected}" tabindex="0"` : ""}>
+        ${S.chatSelecting ? `<input class="chat-check" type="checkbox" tabindex="-1" aria-label="Chat „${esc(c.title)}“ auswählen" ${selected ? "checked" : ""}>` : ""}
         ${c.pinned ? `<span class="pin">${ic("pin", "sm")}</span>` : ""}
         <span class="t" title="${esc(c.title)}">${S.gen[c.id] ? '<span class="spinner" title="Antwort läuft"></span> ' : ""}${esc(c.title)}</span>
-        <button data-act="menu" title="Mehr …">${ic("ellipsis", "sm")}</button>
+        <button data-act="menu" title="Mehr …" aria-label="Aktionen für ${esc(c.title)}">${ic("ellipsis", "sm")}</button>
       </div>${extra || ""}`;
   }
   function searchText(m) {
@@ -1128,9 +1160,14 @@
   }
   function renderChatList() {
     const box = $("#chatList");
+    if (S.chatSelecting && S.chatsLoaded && !S.chats.length) S.chatSelecting = false;
+    box.classList.toggle("selecting", S.chatSelecting);
+    $("#selectChatsBtn").classList.toggle("hidden", S.chatSelecting || !S.chats.length);
+    $("#chatSelectionBar").classList.toggle("hidden", !S.chatSelecting);
     if (!S.chatsLoaded) { box.innerHTML = '<div class="muted small-text" style="padding:6px"><span class="spinner"></span> Chats werden geladen …</div>'; return; }
     const q = ($("#chatSearch").value || "").trim().toLowerCase();
     const list = visibleChats();
+    updateChatSelection();
     if (q) {
       const hits = [];
       for (const c of list) {
@@ -1155,7 +1192,7 @@
       const open = folderOpen[f] !== false;
       html += `<div class="chat-group folder" data-folder="${esc(f)}">${ic(open ? "folder-open" : "folder", "sm")} <span class="fname">${esc(f)}</span> <span class="muted">${items.length}</span>
         <button type="button" data-fact="menu" title="Ordner …">${ic("ellipsis", "sm")}</button></div>`;
-      if (open) html += items.map(c => chatItemHtml(c)).join("") || '<div class="muted small-text" style="padding:2px 10px 6px">leer – Chats über „…“ hierher verschieben</div>';
+      if (open) html += items.map(c => chatItemHtml(c)).join("") || '<div class="muted small-text" style="padding:2px 10px 6px">leer – Chats über „…“ oder die Mehrfachauswahl hierher verschieben</div>';
     }
     const rest = list.filter(c => !c.pinned && !c.folder);
     if (rest.length) html += (pinned.length || fl.length ? `<div class="chat-group">${ic("message-square", "sm")} Chats</div>` : "") + rest.map(c => chatItemHtml(c)).join("");
@@ -1168,6 +1205,24 @@
   }
   $("#chatSearch").addEventListener("input", renderChatList);
   $("#chatSearch").addEventListener("keydown", (ev) => { if (ev.key === "Escape") { $("#chatSearch").value = ""; renderChatList(); } });
+  $("#selectChatsBtn").addEventListener("click", () => setChatSelection(true));
+  $("#cancelChatSelection").addEventListener("click", () => setChatSelection(false));
+  $("#selectAllChats").addEventListener("change", (ev) => {
+    const on = ev.target.checked;
+    matchingChats().forEach(c => { if (on) S.selectedChats.add(c.id); else S.selectedChats.delete(c.id); });
+    renderChatList();
+  });
+  $("#moveSelectedChats").addEventListener("click", () => {
+    const selected = S.chats.filter(c => S.selectedChats.has(c.id));
+    if (selected.length) moveChatsToFolder(selected);
+  });
+  $("#deleteSelectedChats").addEventListener("click", () => {
+    const selected = S.chats.filter(c => S.selectedChats.has(c.id));
+    if (selected.length) deleteChats(selected);
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && S.chatSelecting && $("#modal").classList.contains("hidden")) setChatSelection(false);
+  });
 
   function openChat(id, query) {
     S.activeChat = id; LS.set("activeChat", id); renderChatList(); renderMessages(); closeChatList();
@@ -1189,9 +1244,15 @@
     if (!el) return;
     const id = el.dataset.id, c = S.chats.find(x => x.id === id);
     if (!c) return;
+    if (S.chatSelecting) { toggleChatSelection(id); return; }
     const btn = ev.target.closest("button[data-act]");
     if (btn) { chatMenu(btn, c); return; }
     openChat(id, ($("#chatSearch").value || "").trim());
+  });
+  $("#chatList").addEventListener("keydown", (ev) => {
+    if (!S.chatSelecting || (ev.key !== " " && ev.key !== "Enter")) return;
+    const el = ev.target.closest(".chat-item");
+    if (el && S.chats.some(c => c.id === el.dataset.id)) { ev.preventDefault(); toggleChatSelection(el.dataset.id); }
   });
 
   function renameChat(c) {
@@ -1199,21 +1260,35 @@
     if (t && t.trim()) { c.title = t.trim().slice(0, 80); saveChats(c); renderChatList(); renderMessages(); }
   }
   function deleteChat(c) {
-    if (!confirmBox(`Chat „${c.title}“ löschen?`)) return;
-    const id = c.id;
-    if (S.gen[id]) stopGeneration(id);
-    const media = [];
+    deleteChats([c]);
+  }
+  function chatMedia(chats) {
+    const media = new Set();
     const walk = (msgs) => (msgs || []).forEach(m => {
-      if (m.image_url || m.video_url) media.push(m.image_url || m.video_url);
-      (m.images || []).forEach(x => { if (x && x.url && x.url !== m.image_url) media.push(x.url); });
-      (m.vers || []).forEach(v => { if (v) { if (v.m && (v.m.image_url || v.m.video_url)) media.push(v.m.image_url || v.m.video_url); walk(v.tail); } });
+      if (m.image_url || m.video_url) media.add(m.image_url || m.video_url);
+      (m.images || []).forEach(x => { if (x && x.url) media.add(x.url); });
+      (m.vers || []).forEach(v => { if (v) { if (v.m && (v.m.image_url || v.m.video_url)) media.add(v.m.image_url || v.m.video_url); walk(v.tail); } });
     });
-    walk(c.messages);
+    chats.forEach(c => walk(c.messages));
+    return [...media];
+  }
+  function deleteChats(chats) {
+    const question = chats.length === 1 ? `Chat „${chats[0].title}“ löschen?` :
+      `${chats.length} Chats wirklich löschen? Das kann nicht rückgängig gemacht werden.`;
+    if (!confirmBox(question)) return;
+    const ids = new Set(chats.map(c => c.id));
+    for (const id of ids) {
+      if (S.gen[id]) { stopGeneration(id); abortGen(S.gen[id]); }
+      S.selectedChats.delete(id);
+      deleteChatRemote(id);
+    }
+    const media = chatMedia(chats);
     if (media.length) api("/api/images/delete", { body: { names: media } }).catch(() => {});
-    S.chats = S.chats.filter(x => x.id !== id);
-    deleteChatRemote(id);
-    if (S.activeChat === id) S.activeChat = visibleChats()[0] ? visibleChats()[0].id : null;
+    S.chats = S.chats.filter(c => !ids.has(c.id));
+    if (ids.has(S.activeChat)) S.activeChat = visibleChats()[0] ? visibleChats()[0].id : null;
+    if (S.chatsLoaded && !S.chats.length) S.chatSelecting = false;
     LS.set("activeChat", S.activeChat); renderChatList(); renderMessages();
+    if (chats.length > 1) toast(`${chats.length} Chats gelöscht.`, "ok");
   }
   function moveToFolder(c) {
     const fl = folders();
@@ -1223,6 +1298,30 @@
       <form class="search-row" id="folderForm" style="margin-top:12px"><input id="folderName" placeholder="Neuer Ordner, z. B. Arbeit" autocomplete="off"><button class="btn primary">Verschieben</button></form>`;
     openModal(`„${c.title}“ in Ordner verschieben`, body, true);
     const set = (f) => { if (f) c.folder = f; else delete c.folder; if (f) { folderOpen[f] = true; LS.set("folderOpen", folderOpen); } saveChats(c); renderChatList(); closeModal(); };
+    $$("#modalBody [data-f]").forEach(b => b.addEventListener("click", () => set(b.dataset.f)));
+    $("#folderForm").addEventListener("submit", (ev) => { ev.preventDefault(); const f = $("#folderName").value.trim().slice(0, 40); if (f) set(f); });
+    setTimeout(() => $("#folderName").focus(), 50);
+  }
+  function moveChatsToFolder(chats) {
+    const fl = folders(), sameFolder = chats.every(c => c.folder === chats[0].folder);
+    const body = `<p class="muted small-text">${chats.length} Chats in einen bestehenden oder neuen Ordner verschieben:</p>
+      <div class="folder-pick">${fl.map(f => `<button type="button" class="chip ${sameFolder && chats[0].folder === f ? "active" : ""}" data-f="${esc(f)}">${ic("folder", "sm")} ${esc(f)}</button>`).join("")}
+      <button type="button" class="chip" data-f="">${ic("x", "sm")} Ohne Ordner</button></div>
+      <form class="search-row" id="folderForm" style="margin-top:12px"><input id="folderName" placeholder="Neuer Ordner, z. B. Arbeit" autocomplete="off" maxlength="40"><button class="btn primary">Verschieben</button></form>`;
+    openModal(`${chats.length} Chats verschieben`, body, true);
+    const set = (f) => {
+      if (f) {
+        const custom = LS.get("folders", []);
+        if (!custom.includes(f)) custom.push(f);
+        LS.set("folders", custom);
+        folderOpen[f] = true; LS.set("folderOpen", folderOpen);
+      }
+      chats.forEach(c => { if (f) c.folder = f; else delete c.folder; saveChats(c); });
+      if ($("#chatSearch").value) { $("#chatSearch").value = ""; }
+      setChatSelection(false);
+      closeModal();
+      toast(f ? `${chats.length} Chats nach „${f}“ verschoben.` : `${chats.length} Chats aus dem Ordner genommen.`, "ok");
+    };
     $$("#modalBody [data-f]").forEach(b => b.addEventListener("click", () => set(b.dataset.f)));
     $("#folderForm").addEventListener("submit", (ev) => { ev.preventDefault(); const f = $("#folderName").value.trim().slice(0, 40); if (f) set(f); });
     setTimeout(() => $("#folderName").focus(), 50);

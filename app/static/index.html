@@ -255,6 +255,20 @@
             </div>
             <div class="chat-search"><svg class="ic sm"><use href="#i-search"/></svg>
               <input type="search" id="chatSearch" placeholder="In allen Chats suchen …" autocomplete="off"></div>
+            <div class="chat-select-actions">
+              <button class="btn small ghost" id="selectChatsBtn" type="button" aria-pressed="false"><svg class="ic sm"><use href="#i-list-checks"/></svg>Auswählen</button>
+            </div>
+            <div class="chat-selection-bar hidden" id="chatSelectionBar">
+              <div class="chat-selection-top">
+                <label class="chat-select-all"><input type="checkbox" id="selectAllChats"><span id="selectAllChatsLabel">Alle auswählen</span></label>
+                <button class="btn small icon ghost" id="cancelChatSelection" type="button" title="Auswahl beenden" aria-label="Auswahl beenden"><svg class="ic sm"><use href="#i-x"/></svg></button>
+              </div>
+              <div class="chat-selection-bottom">
+                <span id="selectedChatCount" class="muted small-text" aria-live="polite">0 ausgewählt</span>
+                <button class="btn small" id="moveSelectedChats" type="button" disabled><svg class="ic sm"><use href="#i-folder"/></svg>In Ordner</button>
+                <button class="btn small danger" id="deleteSelectedChats" type="button" disabled><svg class="ic sm"><use href="#i-trash-2"/></svg>Löschen</button>
+              </div>
+            </div>
             <div id="chatList" class="chat-list"></div>
           </aside>
           <div class="chat-main">

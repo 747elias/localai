@@ -422,6 +422,18 @@ table.files td:nth-child(3), table.files td:nth-child(4) { white-space: nowrap; 
 .chat-search { position: relative; }
 .chat-search .ic { position: absolute; left: 9px; top: 9px; color: var(--muted); }
 .chat-search input { width: 100%; padding-left: 32px; min-height: 34px; }
+.chat-select-actions { display: flex; justify-content: flex-end; margin: -3px -4px -4px 0; }
+.chat-selection-bar { background: var(--surface2); border: 1px solid var(--border); border-radius: 9px; padding: 7px; display: flex; flex-direction: column; gap: 7px; }
+.chat-selection-top, .chat-selection-bottom { display: flex; align-items: center; gap: 6px; }
+.chat-selection-bottom { flex-wrap: wrap; }
+.chat-selection-bottom > span { flex: 1 0 100%; }
+.chat-selection-bottom .btn { flex: 1; padding: 4px 7px; }
+.chat-select-all { display: flex; align-items: center; gap: 7px; flex: 1; color: var(--text2); cursor: pointer; padding: 3px 2px; }
+.chat-select-all input { width: 17px; height: 17px; flex: none; }
+.chat-item .chat-check { width: 18px; height: 18px; flex: none; margin-right: 3px; }
+.chat-item.selected { background: var(--accent-soft); color: var(--text); }
+.chat-list.selecting .chat-item button { display: none; }
+.chat-list.selecting .chat-hit { padding-left: 35px; }
 .chat-list { overflow: auto; display: flex; flex-direction: column; gap: 2px; min-height: 0; flex: 1; }
 .chat-group { font-size: .78rem; font-weight: 650; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); padding: 10px 8px 4px;
   display: flex; align-items: center; gap: 6px; }
@@ -1006,6 +1018,10 @@ button.source:hover { border-color: var(--accent); color: var(--text); }
   .chat-toolbar #thinkHint { display: none; }
   .chat-item { padding: 10px 8px; }
   .chat-item button { padding: 6px 8px; opacity: 1; }
+  .chat-select-all { min-height: 34px; font-size: 16px; }
+  .chat-item .chat-check { width: 20px; height: 20px; }
+  .chat-selection-bottom .btn { min-height: 36px; }
+  .chat-selection-bottom > span { font-size: 13px; }
   .messages { padding: 10px; gap: 12px; }
   .msg.user img, .msg.user .msg-imgs img { max-width: 100%; }
   .msg.assistant .body { padding: 9px 11px; }
